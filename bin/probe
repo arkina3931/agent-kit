@@ -156,6 +156,48 @@ if command -v claude >/dev/null 2>&1; then
   if [ -n "$p" ] && [ -d "$p" ]; then pass "pstack → $p"; else warn "pstack 未安装"; fi
 fi
 
+# ---- 3b. MCP 可见性 -------------------------------------------------------
+# 只做可见性，不假装能拦。用户级 MCP 清了也拦不住 Codex 内置的远端服务，
+# 所以这里只报数字，不设阈值、不判失败。
+head2 "MCP 数量（仅可见性）"
+mcp_claude="$(jq -r '[.mcpServers // {} | keys[]] | length' "$HOME/.claude.json" 2>/dev/null || echo '?')"
+mcp_codex="$( [ -f "$ETC/config.toml" ] && awk '/^\[mcp_servers\./{n++} END{print n+0}' "$ETC/config.toml" || echo 0)"
+mcp_gemini="$( [ -f "$HOME/.gemini/config/mcp_config.json" ] \
+  && jq -r '[.mcpServers // {} | keys[]] | length' "$HOME/.gemini/config/mcp_config.json" 2>/dev/null \
+  || echo 0)"
+mcp_gemini="${mcp_gemini:-0}"
+printf '  info  claude=%s  codex=%s  gemini=%s\n' "$mcp_claude" "$mcp_codex" "$mcp_gemini"
+[ "$mcp_codex" != "0" ] && warn "codex 有 $mcp_codex 个用户级 MCP：codex-worker 走 T3 时它们会跟着进线程"
+[ "$mcp_gemini" != "0" ] && warn "gemini 有 $mcp_gemini 个 MCP：agy-ask 的 bwrap 只读沙箱可能让它启动失败"
+
+# ---- 3c. 攻坚通道 --------------------------------------------------------
+head2 "攻坚通道"
+WORKER_BACKEND="${AK_WORKER_BACKEND:-}"
+case "$WORKER_BACKEND" in
+  t3)
+    pass "AK_WORKER_BACKEND=t3（线程进面板，手机可见）"
+    if command -v t3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+      t3p="$(jq -r '.port // empty' "${AK_T3_BASE_DIR:-$HOME/.t3}/userdata/server-runtime.json" 2>/dev/null)"
+      if [ -n "$t3p" ] && curl -sS -o /dev/null --max-time 3 "http://127.0.0.1:$t3p" 2>/dev/null; then
+        pass "T3 服务可达（端口 $t3p）"
+      else
+        fail "T3 服务不可达（端口 ${t3p:-未知}）：codex-worker 会硬失败，不会静默回退"
+      fi
+    else
+      fail "AK_WORKER_BACKEND=t3 但缺少 t3 或 curl"
+    fi
+    ;;
+  direct)
+    warn "AK_WORKER_BACKEND=direct：无面板，手机上只能等最终结果"
+    ;;
+  "")
+    fail "AK_WORKER_BACKEND 为空，codex-worker 会拒绝启动"
+    ;;
+  *)
+    fail "AK_WORKER_BACKEND=$WORKER_BACKEND 不合法（只能 t3 或 direct）"
+    ;;
+esac
+
 # ---- 4. 真实调用 ---------------------------------------------------------
 if [ "$DEEP" -eq 1 ]; then
   head2 "真实调用（花钱，慎用）"

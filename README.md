@@ -116,13 +116,35 @@ agy-ask --bg ...                                  # 后台跑
 ```bash
 worktree-new myrepo feat-x          # 先单开一个工作树
 codex-worker /path/to/repo.worktrees/feat-x "<任务+接口+验收>"
-codex-worker --resume <session_id> <工作树> "<追加>"
-codex-worker --readonly <目录> "<简报>"            # 只读会诊
-codex-worker --schema <file> ...                   # 要结构化输出
+codex-worker --resume <threadId> <工作树> "<追加>"
+codex-worker --no-wait <工作树> "<长任务>"          # 起了线程就返回
+codex-worker --direct <工作树> "<任务>"             # 单次走黑盒
+codex-worker --readonly <目录> "<简报>"             # 只读会诊（强制 direct）
 ```
 
-关键设计：**绝不裸跑 `codex exec`。** 它默认完全访问。这里固定
-`-s workspace-write`（或 `--readonly`）+ 固定档位，派出去的活只能改那个工作树。
+**默认走 T3 通道。** 线程落在 T3 Code 面板里，手机上能实时看进度、翻 Diff、随时接管。
+型号和档位仍由 `models.env` 通过 `--model` 和 `--option reasoningEffort` 显式传，
+所以「面板可见」和「单点锁型号」两全。
+
+分两段跑，这是避开 Bash 超时的关键：
+
+1. `t3 thread start` 不带 `--wait`，**2 秒内**拿回 threadId（实测）
+2. 轮询 `t3 thread show` 直到 `status=completed`，取最后一条 assistant 消息
+
+直接 `--wait` 会把整个攻坚任务塞进一次调用，`xhigh` 跑 15 分钟必然撞超时。
+
+关键设计：**绝不裸跑 `codex exec`。** 它默认完全访问。
+
+| 通道 | 只读保护 | 面板可见 | 何时用 |
+|---|---|---|---|
+| `t3`（默认） | 只有 provider 自己的权限模式 | 有 | 常规攻坚，尤其是你要在手机上盯 |
+| `direct` | **内核级** `-s read-only` / `workspace-write` | 无 | `--readonly` 会诊、SSH 无头、T3 没起 |
+
+`--readonly` 会自动切到 `direct` —— T3 里没有内核级只读保护，不能让「只读」变成「可写」。
+
+**T3 不可达时硬失败，绝不回退。** 配置说 `t3` 却没连上，脚本 `exit 1` 并告诉你端口。
+静默退回黑盒，你在手机上会以为任务还在跑。
+
 简报里强制要求它改完自己跑一遍验证，并按「做了什么 / 验证 / 没做」三段汇报。
 
 ### codex-review — 合并前的最后一道关
@@ -211,16 +233,6 @@ project-init --remove     # 卸掉
 ```bash
 bash ~/.agent-kit/install.sh
 ```
-
-新机器从仓库拉一份：
-
-```bash
-git clone https://github.com/arkina3931/agent-kit.git ~/.agent-kit
-bash ~/.agent-kit/install.sh
-```
-
-`state/` 是本机调用日志，不在版本库里，`install.sh` 会自己建。`models.env` 进仓库的是出厂
-配置，本机按额度调过之后 `git status` 会显示它已修改，那属正常，按需提交或忽略。
 
 ## 唯一需要你注意的坑
 

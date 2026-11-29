@@ -54,7 +54,21 @@ if [ -n "$REMOVE" ]; then
   [ -d "$target" ] || die "工作树不存在：$target"
   dirty="$(git -C "$target" status --porcelain 2>/dev/null)"
   [ -n "$dirty" ] && { printf '%s\n' "$dirty" >&2; die "$target 还有未提交改动，先处理掉再删"; }
-  git -C "$ROOT" worktree remove "$target" && printf '已删除 %s\n' "$target"
+  git -C "$ROOT" worktree remove "$target" || die "git worktree remove 失败"
+
+  # 顺手把 T3 里对应的项目和线程清掉。
+  # codex-worker 会把工作树注册成独立 T3 项目（否则 T3 归到父项目、在主仓里跑）。
+  # 不清理的话，每删一个工作树就在手机面板里留一个幽灵项目。
+  if command -v t3 >/dev/null 2>&1; then
+    if t3 project remove --force "$target" >/dev/null 2>&1; then
+      printf '已删除 T3 项目（含其线程）\n'
+    fi
+    # 清掉 codex-worker 留下的活跃标记，避免下次同名工作树被误拦。
+    hash="$(printf '%s' "$target" | sha1sum | cut -c1-12)"
+    rm -f "$HOME/.agent-kit/state/codex/active-$hash.json" 2>/dev/null
+  fi
+
+  printf '已删除 %s\n' "$target"
   exit 0
 fi
 

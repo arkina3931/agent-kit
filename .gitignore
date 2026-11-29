@@ -7,6 +7,3 @@ state/**
 *.log.jsonl
 *.session
 *.brief.md
-
-# 本机调过的模型配置；仓库里只保留出厂模板
-# models.env

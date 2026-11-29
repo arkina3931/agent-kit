@@ -234,6 +234,16 @@ project-init --remove     # 卸掉
 bash ~/.agent-kit/install.sh
 ```
 
+新机器从仓库拉一份：
+
+```bash
+git clone https://github.com/arkina3931/agent-kit.git ~/.agent-kit
+bash ~/.agent-kit/install.sh
+```
+
+`state/` 是本机调用日志，不在版本库里，`install.sh` 会自己建。`models.env` 进仓库的是出厂
+配置，本机按额度调过之后 `git status` 会显示它已修改，那属正常。
+
 ## 唯一需要你注意的坑
 
 `codex-review` 的轮次是按**审查范围**记的，不是按 diff 内容。所以你修完之后再跑就是第 2 轮，

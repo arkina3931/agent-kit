@@ -23,13 +23,16 @@
 - 派 Gemini：大方案独立第二稿、视觉方向、界面文案与交互、头脑风暴、方案对抗。
 - 派 Codex：成块后端 / 算法 / 数据处理 / 性能、修不动的疑难 Bug、合并前的分级审查、跨站浏览器操作。
 
-## 三个派活脚本
+## 派活通道
 
-| 脚本 | 作用 | 硬约束 | 型号来源 |
+| 通道 | 作用 | 硬约束 | 型号来源 |
 | --- | --- | --- | --- |
+| `delegate_task`（T3 线程内） | 攻坚实现、探索性并行 | T3 原生父子线程与 worktree 隔离 | `slot <槽位>` 的 JSON |
+| `codex-worker`（外部终端） | 让 Codex 在指定工作树里干活 | 固定 `workspace-write` 沙箱，不裸跑 `codex exec` | `AK_WORKER_*` |
 | `agy-ask` | 让 Gemini 出方案 / 改文案 / 挑刺 | bwrap 只读挂载，仓库写不进去；只读命令白名单 | `AK_GEMINI_{PLAN,COPY,RISK}_*` |
-| `codex-worker` | 让 Codex 在指定工作树里干活 | 固定 `workspace-write` 沙箱，不裸跑 `codex exec` | `AK_WORKER_*` |
 | `codex-review` | 合并前的分级审查 | `read-only` 沙箱；BLOCKER/NIT 两级；最多两轮；敏感路径升档 | `AK_REVIEW_*` |
+
+`agy-ask` 和 `codex-review` 不迁进 T3：前者要内核级只读，后者要两轮上限和并发锁，`delegate_task` 都没有。
 
 ## 型号不写在这里
 

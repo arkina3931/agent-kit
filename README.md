@@ -26,6 +26,7 @@ Codex 最严谨、最擅长硬活和审查，但汇报难读、审美差、小�
 │   ├── codex-review      合并前分级审查，最多两轮
 │   ├── worktree-new      为一次派活单开工作树
 │   ├── project-init      把路由块写进某个仓库（AGENTS.md + CLAUDE.md 指针）
+│   ├── slot              把 models.env 的槽位翻译成 delegate_task 的 target JSON
 │   └── probe             开工前探测：槽位是否还指向真实可用的模型
 ├── rules/
 │   ├── CLAUDE.md         → ~/.claude/CLAUDE.md（主控 + 路由表）
@@ -111,7 +112,34 @@ agy-ask --bg ...                                  # 后台跑
 还有一条更重要：**主控不给它自己的草稿。** 两份独立方案放在一起才有互补价值，
 喂了草稿就变成拿自己的答案去问第二个人。
 
-### codex-worker — 让 Codex 干活
+### 攻坚任务走哪条路
+
+| 你在哪 | 用什么 | 为什么 |
+|---|---|---|
+| T3 托管线程（有 `delegate_task`） | `delegate_task` | 原生父子线程树，手机可见，完成自动唤醒，不用轮询 |
+| 外部终端 / SSH（没有） | `codex-worker` | 脚本侧没有别的路 |
+
+`delegate_task` 的 `target` **不要手写型号**，用桥接脚本：
+
+```bash
+slot worker        # {"providerInstanceId":"codex","model":"...","options":{"reasoningEffort":"..."}}
+slot review --model
+slot --list        # 全部槽位
+```
+
+`slot` 读的是 `models.env`，所以「delegate 会绕开单点真相」这个问题被堵上了。
+`probe` 仍会扫描 `rules/` 和 `templates/` 里有没有人把型号写回去。
+
+T3 里派攻坚时记住三条：
+
+- `isolation: "worktree"` —— 需要独立工作树时必须传。不传默认 `shared`，和父线程抢同一份文件。
+- 默认异步，**别加 `mode: "wait"`**。工具自己写着：完成会唤醒本线程，不要等、不要轮询。
+- `role` 按性质填：`implementation` / `research` / `review` / `design` / `test` / `general`。
+
+`agy-ask` 和 `codex-review` **不迁**：前者靠 bwrap 内核只读，后者靠两轮上限、升档和 flock，
+`delegate_task` 一个都给不了。
+
+### codex-worker — 外部终端让 Codex 干活
 
 ```bash
 worktree-new myrepo feat-x          # 先单开一个工作树

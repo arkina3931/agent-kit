@@ -132,10 +132,43 @@ command -v t3 >/dev/null 2>&1 && pass "t3" || warn "t3 未装（脚本派活照�
 
 # ---- 3. 脚本与规则 -------------------------------------------------------
 head2 "派活脚本与规则"
-for s in agy-ask codex-worker codex-review worktree-new project-init; do
+for s in agy-ask codex-worker codex-review worktree-new project-init slot; do
   if [ -x "$KIT/bin/$s" ]; then pass "$s"; else fail "$s 缺失或不可执行"; fi
 done
 [ -f "$KIT/schemas/review.json" ] && pass "review schema" || fail "review schema 缺失"
+
+# slot 是 delegate_task 的型号桥。它输出的 provider 必须在 T3 里真的存在，
+# 否则主控照着贴 origin 会报错，而错误要到派活那一刻才出现。
+T3_BASE="${AK_T3_BASE_DIR:-$HOME/.t3}"
+if [ -x "$KIT/bin/slot" ]; then
+  t3_providers="$(python3 -I -c "
+import json
+try:
+    d=json.load(open('$T3_BASE/userdata/model-manifest.json'))
+    print(' '.join(d['manifest']['providers'].keys()))
+except Exception:
+    pass
+" 2>/dev/null)"
+  slot_ok=1
+  for s in worker review gemini-plan gemini-copy gemini-risk; do
+    j="$(AK_T3_BASE_DIR="$T3_BASE" "$KIT/bin/slot" "$s" 2>/dev/null)" || { fail "slot $s 执行失败"; slot_ok=0; continue; }
+    if ! printf '%s' "$j" | jq -e '.providerInstanceId and .model' >/dev/null 2>&1; then
+      fail "slot $s 输出不是合法 target JSON：$j"; slot_ok=0
+    fi
+  done
+  if [ "$slot_ok" -eq 1 ] && [ -n "$t3_providers" ]; then
+    missing=""
+    for s in worker gemini-plan; do
+      p="$(AK_T3_BASE_DIR="$T3_BASE" "$KIT/bin/slot" "$s" 2>/dev/null | jq -r '.providerInstanceId // empty')"
+      case " $t3_providers " in *" $p "*) ;; *) missing="$missing $s:$p" ;; esac
+    done
+    if [ -z "$missing" ]; then
+      pass "slot 输出可用（provider 都在 T3 里：$t3_providers）"
+    else
+      fail "slot 指向的 provider 在 T3 里不存在：$missing（T3 有：$t3_providers）"
+    fi
+  fi
+fi
 
 for f in "$HOME/.claude/CLAUDE.md" "$ETC/AGENTS.md" "$HOME/.gemini/GEMINI.md"; do
   if [ -L "$f" ] || [ -f "$f" ]; then pass "$f"; else warn "$f 不存在"; fi

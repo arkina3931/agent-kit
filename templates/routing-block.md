@@ -13,15 +13,20 @@
 | 大方案 / 架构 / 数据模型 | `AK_GEMINI_PLAN_*` | 自己写一版 + 后台 `agy-ask <目录> "<原话+背景>"`（不给自己的草稿） |
 | 前端视觉 / 界面文案 | `AK_GEMINI_COPY_*` | `agy-ask --copy <目录> "<给谁用+要做什么+当前文案>"` |
 | 方案对抗 / 边界漏洞 | `AK_GEMINI_RISK_*` | `agy-ask --risk <目录> "<改动说明>"` |
-| 硬骨头 / 成块后端 / 算法 | `AK_WORKER_*` | `codex-worker <工作树> "<任务+接口+验收>"`；默认落 T3 面板，手机可见 |
+| 硬骨头 / 成块后端 / 算法 | `AK_WORKER_*` | T3 线程内：`delegate_task`（`target` 用 `slot worker` 的输出）；外部终端：`codex-worker <工作树> "<任务+接口+验收>"` |
 | 顾问兜底 | `AK_WORKER_*` | `codex-worker --readonly <目录> "<简报>"`，修两次不过或要绕时就问 |
 | 合并前审查 | `AK_REVIEW_*` | `codex-review --base <分支>`；敏感路径自动升到 `AK_REVIEW_CRITICAL_EFFORT` |
 
-要查看当前槽位解析成什么，跑 `probe`。想临时换档用 `--effort`，想强制深审用 `--critical`。
+要查看当前槽位解析成什么，跑 `probe` 或 `slot <槽位>`。想临时换档用 `--effort`，想强制深审用 `--critical`。
 
-攻坚任务默认经 T3 通道（`AK_WORKER_BACKEND=t3`），线程出现在 T3 面板里，
-用户能在手机上实时看进度和 Diff。长任务用 `--no-wait` 先拿 threadId，别阻塞等待。
-T3 服务不可达时脚本硬失败，不静默回退黑盒 —— 回退会让手机上的人以为任务丢了。
+**攻坚按所在环境分两条路：**
+
+- **T3 托管线程内**（工具表里有 `delegate_task`）：直接用它，`target` 来自 `slot worker`，
+  需要独立工作树就传 `isolation: "worktree"`。默认异步，完成会唤醒本线程，不要等待、不要轮询。
+- **外部终端 / SSH**：用 `codex-worker`。默认经 T3 通道落面板；T3 不可达时硬失败，不静默回退黑盒。
+
+**只读咨询和合并前审查永远走脚本**：`agy-ask` 有 bwrap 内核只读，`codex-review` 有两轮上限、
+升档和 flock 审计，`delegate_task` 都给不了。
 
 规则：
 

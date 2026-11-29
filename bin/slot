@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# slot — 把 models.env 里的一个槽位翻译成 delegate_task 能直接吃的 target JSON。
+#
+# 存在的理由：主控在 T3 线程里要调 delegate_task，但型号必须来自 models.env。
+# 让它自己去读文件、拼 JSON，等于把「单点真相」变成「靠自觉」。
+# 这里读一次、吐一段 JSON，主控原样塞进 target 即可。
+#
+# 用法：
+#   slot <槽位>          输出 target JSON
+#   slot <槽位> --model   只输出型号
+#   slot <槽位> --effort  只输出档位
+#   slot --list           列出所有槽位
+#
+# 槽位：worker | review | gemini-plan | gemini-copy | gemini-risk
+#
+# 退出码：0 成功；1 配置错误或槽位不存在。
+
+set -uo pipefail
+
+KIT="${AGENT_KIT:-$HOME/.agent-kit}"
+AK_PROG="slot"
+
+. "$KIT/lib.sh"
+ak_load_models
+
+die() { printf 'slot: %s\n' "$*" >&2; exit 1; }
+
+usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
+
+FIELD=""
+case "${1:-}" in
+  ""|-h|--help) usage ;;
+  --list)
+    printf 'worker       Codex 攻坚（AK_WORKER_*）\n'
+    printf 'review       Codex 审查（AK_REVIEW_*）\n'
+    printf 'gemini-plan  Gemini 方案（AK_GEMINI_PLAN_*）\n'
+    printf 'gemini-copy  Gemini 文案（AK_GEMINI_COPY_*）\n'
+    printf 'gemini-risk  Gemini 风险（AK_GEMINI_RISK_*）\n'
+    exit 0
+    ;;
+  *) SLOT="$1"; shift ;;
+esac
+case "${1:-}" in
+  "") ;;
+  --model) FIELD="model" ;;
+  --effort) FIELD="effort" ;;
+  *) die "未知参数 $1（-h 看用法）" ;;
+esac
+
+case "$SLOT" in
+  worker)      ak_slot AK_WORKER_MODEL AK_WORKER_EFFORT ;;
+  review)      ak_slot AK_REVIEW_MODEL AK_REVIEW_EFFORT ;;
+  gemini-plan) ak_slot AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT ;;
+  gemini-copy) ak_slot AK_GEMINI_COPY_MODEL AK_GEMINI_COPY_EFFORT ;;
+  gemini-risk) ak_slot AK_GEMINI_RISK_MODEL AK_GEMINI_RISK_EFFORT ;;
+  *) die "未知槽位 $SLOT（--list 看全部）" ;;
+esac
+
+MODEL="$AK_MODEL"
+EFFORT="$AK_EFFORT"
+
+case "$FIELD" in
+  model)  printf '%s\n' "$MODEL"; exit 0 ;;
+  effort) printf '%s\n' "$EFFORT"; exit 0 ;;
+esac
+
+# provider 按槽位归属决定：Codex 槽位用 AK_T3_PROVIDER，Gemini 槽位固定 antigravity。
+# 型号 id 的形态两家不同：
+#   Codex      —— 型号 + options.reasoningEffort
+#   Antigravity—— 基础名 + options.thought_level（档位不拼进 id）
+case "$SLOT" in
+  gemini-*)
+    PROVIDER="${AK_T3_GEMINI_PROVIDER:-antigravity}"
+    jq -nc --arg p "$PROVIDER" --arg m "$MODEL" --arg e "$EFFORT" \
+      '{providerInstanceId:$p, model:$m, options:{thought_level:$e}}'
+    ;;
+  *)
+    PROVIDER="${AK_T3_PROVIDER:-codex}"
+    [ -n "$PROVIDER" ] || die "$AK_MODELS 里 AK_T3_PROVIDER 为空"
+    jq -nc --arg p "$PROVIDER" --arg m "$MODEL" --arg e "$EFFORT" \
+      '{providerInstanceId:$p, model:$m, options:{reasoningEffort:$e}}'
+    ;;
+esac

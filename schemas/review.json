@@ -1,0 +1,67 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["pass", "block"],
+      "description": "pass when there is no BLOCKER finding; block when there is at least one"
+    },
+    "round": {
+      "type": "integer",
+      "description": "which review round this is"
+    },
+    "scope": {
+      "type": "string",
+      "description": "what was reviewed: the diff range or files"
+    },
+    "blockers": {
+      "type": "integer",
+      "description": "number of BLOCKER findings"
+    },
+    "nits": {
+      "type": "integer",
+      "description": "number of NIT findings"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": ["BLOCKER", "NIT"],
+            "description": "BLOCKER only when it loses data, computes a wrong number, crosses a permission boundary, sends something wrong to a third party, or crashes on a reachable path"
+          },
+          "title": {
+            "type": "string",
+            "description": "one line, what is wrong"
+          },
+          "where": {
+            "type": "string",
+            "description": "file:line"
+          },
+          "trigger": {
+            "type": "string",
+            "description": "the concrete inputs or state that make it happen; for a BLOCKER this is mandatory and must be a reachable path"
+          },
+          "impact": {
+            "type": "string",
+            "description": "what the user or the data loses when it fires"
+          },
+          "fix": {
+            "type": "string",
+            "description": "the smallest change that removes it"
+          },
+          "runnable": {
+            "type": "boolean",
+            "description": "true only when you actually reproduced it with a command in this session"
+          }
+        },
+        "required": ["severity", "title", "where", "trigger", "impact", "fix", "runnable"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["verdict", "round", "scope", "blockers", "nits", "findings"],
+  "additionalProperties": false
+}

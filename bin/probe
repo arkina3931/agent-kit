@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# probe — 开工前探测：配置槽位是否还指向真实可用的模型。
+#
+# 这是模型换代的预警线。官方下线旧型号、改名、或改默认档位时，
+# 这里第一秒就红字报出来，不会等到派活半途才发现。
+#
+# 检查四层：
+#   1. models.env 存在且每个槽位都显式给了型号和档位，档位在合法阶梯里
+#   2. 每个型号确实出现在对应 CLI 的可用模型列表里
+#   3. 引擎、依赖、派活脚本、规则软链、pstack 在位
+#   4. --deep 时各发一次极低开销的真实调用
+#
+# 用法：probe [--deep] [--quiet]
+# 退出码：0 全通；1 有硬失败（配置错误或型号不存在）。
+
+set -uo pipefail
+
+KIT="${AGENT_KIT:-$HOME/.agent-kit}"
+DEEP=0
+QUIET=0
+for a in "$@"; do
+  case "$a" in
+    --deep) DEEP=1 ;;
+    --quiet) QUIET=1 ;;
+    -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'probe: 未知参数 %s\n' "$a" >&2; exit 1 ;;
+  esac
+done
+
+ETC="${CODEX_HOME:-$HOME/.codex}"
+ok=0; bad=0; warned=0
+pass() { [ "$QUIET" -eq 1 ] || printf '  ok    %s\n' "$1"; ok=$((ok+1)); }
+fail() { printf '  FAIL  %s\n' "$1"; bad=$((bad+1)); }
+warn() { printf '  warn  %s\n' "$1"; warned=$((warned+1)); }
+head2() { [ "$QUIET" -eq 1 ] || printf '\n== %s ==\n' "$1"; }
+
+# ---- 1. 配置槽位 ---------------------------------------------------------
+head2 "模型配置（唯一真相来源）"
+MODELS="${AGENT_KIT_MODELS:-$KIT/models.env}"
+if [ ! -f "$MODELS" ]; then
+  fail "$MODELS 不存在。cp $KIT/models.env.example $MODELS 后按需改"
+  printf '\n无法继续，配置缺失。\n'; exit 1
+fi
+pass "$MODELS"
+
+# shellcheck source=/dev/null
+. "$KIT/lib.sh"
+ak_load_models 2>/dev/null || { fail "models.env 读取失败"; exit 1; }
+
+# 槽位表：名字 | 型号变量 | 档位变量
+SLOTS="worker:AK_WORKER_MODEL:AK_WORKER_EFFORT
+review:AK_REVIEW_MODEL:AK_REVIEW_EFFORT
+review-critical:AK_REVIEW_MODEL:AK_REVIEW_CRITICAL_EFFORT
+gemini-plan:AK_GEMINI_PLAN_MODEL:AK_GEMINI_PLAN_EFFORT
+gemini-copy:AK_GEMINI_COPY_MODEL:AK_GEMINI_COPY_EFFORT
+gemini-risk:AK_GEMINI_RISK_MODEL:AK_GEMINI_RISK_EFFORT"
+
+CODEX_SLUGS=""; GEMINI_SLUGS=""
+if command -v codex >/dev/null 2>&1 && [ -f "$ETC/models_cache.json" ]; then
+  CODEX_SLUGS="$(jq -r '.models[].slug' "$ETC/models_cache.json" 2>/dev/null)"
+fi
+if command -v agy >/dev/null 2>&1; then
+  GEMINI_SLUGS="$(agy models 2>/dev/null | awk '{print $1}')"
+fi
+
+while IFS=: read -r name mvar evar; do
+  [ -n "$name" ] || continue
+  eval "m=\${$mvar:-}"; eval "e=\${$evar:-}"
+  if [ -z "$m" ]; then fail "$name: $mvar 为空，必须显式写型号"; continue; fi
+  if [ -z "$e" ]; then fail "$name: $evar 为空，必须显式写思考强度"; continue; fi
+
+  valid=0
+  for lvl in $AK_EFFORT_LEVELS; do [ "$lvl" = "$e" ] && { valid=1; break; }; done
+  if [ "$valid" -eq 0 ]; then
+    fail "$name: 档位 '$e' 不在 $AK_EFFORT_LEVELS 里"
+    continue
+  fi
+
+  case "$name" in
+    gemini-*)
+      full="$(ak_gemini_id "$m" "$e" 2>/dev/null)"
+      if [ -z "$GEMINI_SLUGS" ]; then
+        warn "$name: 拿不到 agy 模型列表，跳过存在性校验（$full）"
+      elif printf '%s\n' "$GEMINI_SLUGS" | grep -qx "$full"; then
+        pass "$name: $full"
+      else
+        fail "$name: $full 不在 agy 可用模型里。改 models.env 的 $mvar / $evar"
+        printf '%s\n' "$GEMINI_SLUGS" | grep -i "^${m}-" | head -5 | sed 's/^/          可用：/'
+      fi
+      ;;
+    *)
+      if [ -z "$CODEX_SLUGS" ]; then
+        warn "$name: 拿不到 codex 模型列表，跳过存在性校验（$m $e）"
+      elif printf '%s\n' "$CODEX_SLUGS" | grep -qx "$m"; then
+        pass "$name: $m $e"
+      else
+        fail "$name: $m 不在 codex 可用模型里。改 models.env 的 $mvar"
+        printf '%s\n' "$CODEX_SLUGS" | head -6 | sed 's/^/          可用：/'
+      fi
+      ;;
+  esac
+done <<<"$SLOTS"
+
+# 敏感路径正则：空着等于关掉了升档机制，必须报出来。
+if [ -z "${AK_REVIEW_CRITICAL_PATTERN:-}" ]; then
+  fail "AK_REVIEW_CRITICAL_PATTERN 为空，敏感路径自动升档会失效"
+else
+  if printf 'src/billing/pay.ts\nsrc/auth/login.go\n' | grep -Eiq "$AK_REVIEW_CRITICAL_PATTERN"; then
+    pass "敏感路径正则命中自检（billing / auth）"
+  else
+    fail "敏感路径正则匹配不到 billing/auth，升档机制形同虚设"
+  fi
+  if printf 'src/utils/format.ts\nREADME.md\n' | grep -Eiq "$AK_REVIEW_CRITICAL_PATTERN"; then
+    warn "敏感路径正则把普通文件也命中了，会天天升档"
+  else
+    pass "敏感路径正则不误伤普通文件"
+  fi
+fi
+
+# ---- 2. 引擎与依赖 -------------------------------------------------------
+head2 "引擎与依赖"
+for c in codex agy jq bwrap git; do
+  if command -v "$c" >/dev/null 2>&1; then pass "$c"; else
+    case "$c" in
+      bwrap) fail "bwrap 缺失：agy-ask 的只读沙箱装不上" ;;
+      *) fail "$c 未安装" ;;
+    esac
+  fi
+done
+command -v claude >/dev/null 2>&1 && pass "claude" || warn "claude 未安装"
+command -v t3 >/dev/null 2>&1 && pass "t3" || warn "t3 未装（脚本派活照常可用）"
+
+# ---- 3. 脚本与规则 -------------------------------------------------------
+head2 "派活脚本与规则"
+for s in agy-ask codex-worker codex-review worktree-new project-init; do
+  if [ -x "$KIT/bin/$s" ]; then pass "$s"; else fail "$s 缺失或不可执行"; fi
+done
+[ -f "$KIT/schemas/review.json" ] && pass "review schema" || fail "review schema 缺失"
+
+for f in "$HOME/.claude/CLAUDE.md" "$ETC/AGENTS.md" "$HOME/.gemini/GEMINI.md"; do
+  if [ -L "$f" ] || [ -f "$f" ]; then pass "$f"; else warn "$f 不存在"; fi
+done
+
+# 规则文件里不该出现具体型号：出现了就是解耦被绕过。
+leaked="$(grep -rlE 'gpt-[0-9]|gemini-[0-9]|claude-(opus|sonnet|haiku|fable)-[0-9]' \
+  "$KIT/rules" "$KIT/templates" 2>/dev/null || true)"
+if [ -z "$leaked" ]; then
+  pass "规则与模板里没有写死型号"
+else
+  fail "这些文件里写死了型号，模型换代会漏改："
+  printf '%s\n' "$leaked" | sed 's/^/          /'
+fi
+
+if command -v claude >/dev/null 2>&1; then
+  p="$(claude plugin list --json 2>/dev/null | jq -r '.[]? | select(.id|test("^pstack@")) | .installPath' | head -1)"
+  if [ -n "$p" ] && [ -d "$p" ]; then pass "pstack → $p"; else warn "pstack 未安装"; fi
+fi
+
+# ---- 4. 真实调用 ---------------------------------------------------------
+if [ "$DEEP" -eq 1 ]; then
+  head2 "真实调用（花钱，慎用）"
+  d="$(mktemp -d)"; git -C "$d" init -q 2>/dev/null; printf 'x=1\n' >"$d/a.py"
+  if "$KIT/bin/agy-ask" --raw --timeout 240 "$d" "只回答两个字：收到。" 2>/dev/null | grep -q '收到'; then
+    pass "agy-ask"
+  else
+    fail "agy-ask 没按预期回复（看 $KIT/state/agy 最新日志）"
+  fi
+  if "$KIT/bin/codex-worker" --readonly --effort low --timeout 300 "$d" "只回答两个字：收到。不要看也不要改任何文件。" 2>/dev/null | grep -q '收到'; then
+    pass "codex-worker"
+  else
+    fail "codex-worker 没按预期回复（看 $KIT/state/codex 最新日志）"
+  fi
+  rm -rf "$d"
+fi
+
+# ---- 汇总 ----------------------------------------------------------------
+printf '\n通过 %s 项，警告 %s 项，失败 %s 项。\n' "$ok" "$warned" "$bad"
+if [ "$bad" -gt 0 ]; then
+  printf '\n有硬失败。配置类问题改 %s；模型下线就改这一处即可。\n' "$MODELS"
+  exit 1
+fi
+exit 0

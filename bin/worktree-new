@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# worktree-new — 为一次派活单开一个 git 工作树，避免和主线程抢同一份文件。
+#
+# T3 Code 里开 Codex 线程时它会自己建工作树；脚本派活的场合用这个。
+# 建在工作树的同级目录 <repo>.worktrees/<名字>，和主仓分开，主仓状态不受影响。
+#
+# 用法：
+#   worktree-new [选项] [<仓库>] <名字>
+#
+# 选项：
+#   --base <ref>   从哪个分支/提交拉，默认当前 HEAD
+#   --list         列出现有工作树
+#   --remove <名字>  删除（会先检查有没有未提交改动，有就拒绝）
+#   -h, --help
+#
+# 输出：新工作树的绝对路径（可直接喂给 codex-worker）。
+
+set -uo pipefail
+
+die() { printf 'worktree-new: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
+
+BASE=""
+LIST=0
+REMOVE=""
+REPO=""
+NAME=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --base) [ $# -ge 2 ] || die "--base 需要参数"; BASE="$2"; shift 2 ;;
+    --list) LIST=1; shift ;;
+    --remove) [ $# -ge 2 ] || die "--remove 需要参数"; REMOVE="$2"; shift 2 ;;
+    -h|--help) usage ;;
+    -*) die "未知选项 $1（-h 看用法）" ;;
+    *) if [ -z "$REPO" ]; then REPO="$1"; else NAME="$1"; fi; shift ;;
+  esac
+done
+
+[ -n "$REPO" ] || REPO="$(pwd)"
+[ -d "$REPO" ] || die "目录不存在：$REPO"
+REPO="$(cd "$REPO" && pwd)"
+git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "$REPO 不是 git 仓库"
+ROOT="$(git -C "$REPO" rev-parse --show-toplevel)"
+WT_BASE="$(dirname "$ROOT")/$(basename "$ROOT").worktrees"
+
+if [ "$LIST" -eq 1 ]; then
+  git -C "$ROOT" worktree list
+  exit 0
+fi
+
+if [ -n "$REMOVE" ]; then
+  target="$WT_BASE/$REMOVE"
+  [ -d "$target" ] || die "工作树不存在：$target"
+  dirty="$(git -C "$target" status --porcelain 2>/dev/null)"
+  [ -n "$dirty" ] && { printf '%s\n' "$dirty" >&2; die "$target 还有未提交改动，先处理掉再删"; }
+  git -C "$ROOT" worktree remove "$target" && printf '已删除 %s\n' "$target"
+  exit 0
+fi
+
+[ -n "$NAME" ] || die "用法：worktree-new [选项] [<仓库>] <名字>"
+case "$NAME" in */*|.*) die "名字不能带斜杠或点开头：$NAME" ;; esac
+
+target="$WT_BASE/$NAME"
+[ -e "$target" ] && die "已存在：$target（用 --list 看，或换个名字）"
+
+mkdir -p "$WT_BASE"
+# git 自己的 "Preparing worktree" 提示走 stderr，stdout 只留路径，方便 $(...) 直接吃。
+if [ -n "$BASE" ]; then
+  git -C "$ROOT" worktree add -b "$NAME" "$target" "$BASE" >&2 || die "建工作树失败"
+else
+  git -C "$ROOT" worktree add -b "$NAME" "$target" >&2 || die "建工作树失败"
+fi
+
+printf '%s\n' "$target"

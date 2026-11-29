@@ -1,0 +1,12 @@
+# 每次调用的完整日志，只属于本机，不进版本库
+state/
+state/**
+*.log
+*.log.err
+*.log.json
+*.log.jsonl
+*.session
+*.brief.md
+
+# 本机调过的模型配置；仓库里只保留出厂模板
+# models.env

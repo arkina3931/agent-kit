@@ -33,6 +33,8 @@
 │   ├── CLAUDE.md         → ~/.claude/CLAUDE.md（主控 + 路由表）
 │   ├── CODEX.md          → ~/.codex/AGENTS.md（执行与审查纪律）
 │   └── GEMINI.md         → ~/.gemini/GEMINI.md（军师与文案纪律）
+├── skills/
+│   └── contract-handoff/ 前后端并行前的契约冻结模板（三端各一份软链）
 ├── schemas/review.json   审查输出的 JSON schema
 ├── templates/            路由块模板（写进仓库 AGENTS.md 用）
 └── state/                每次调用的完整日志
@@ -219,6 +221,32 @@ codex-review --effort max          # 临时指定档位
   判据细到「改动新增了对可缺失字段的依赖 → 语义回归 BLOCKER」和
   「改动前就依赖该字段 → 不是本次回归 NIT」，因为这两者最容易混。
 
+## Skill 安装纪律
+
+**Skill 元信息常驻上下文。** 主控按 Token 计费，多一个 Skill 每轮都在花钱；
+流程型 Skill 还会强制自建分支、抢写代码、自行合并，和 Orca 托管直接打架。
+所以按角色装，不按「越多越强」装：
+
+| Agent | 适合装 | 不要装 |
+|---|---|---|
+| Claude Code（主控） | 调度类：`orchestration`、`contract-handoff` | 编码/框架/Git 流程类（frontend-design、react 规范、TDD、using-git-worktrees、executing-plans 等） |
+| AGY（前端实现 + 只读顾问） | 前端设计类：frontend-design、web-design-guidelines，以及对应技术栈的性能规范 | 后端架构、数据库迁移、Git 合并类 |
+| Codex（后端 + 审查） | systematic-debugging、test-driven-development、verification-before-completion | 视觉/UI 类；using-git-worktrees、finishing-a-development-branch、subagent-driven-development、using-superpowers |
+
+`agy-ask` 用 `--disable-slash-commands` 禁止斜杠命令和 Skill 展开，技能正文不会被注入；
+但元信息仍会出现在上下文里，所以只读顾问不是零成本。真正想写文件或拉起浏览器的技能
+由 bwrap 挡住，前端施工类 Skill 只留给 Orca 里的 Antigravity worker。
+
+`probe` 的「Skill 可见性」小节只报数字和风险名单，不判失败：claude 超过 3 个、
+出现编码类，codex 出现 Git 流程类，gemini 出现合并类，都会打 warn。
+装什么最终由人拍板。
+
+三端共用的私有 Skill 是 `contract-handoff`（`skills/contract-handoff/SKILL.md`）：
+前后端并行前按固定模板冻结接口、错误码、空态、目录白名单和验收命令，
+主控据此写两份简报，AGY 和 Codex 据此对账，谁也不许私自改契约。
+
+第三方 Skill 的按栈选择、安装命令和「明确不要装」名单在 `skills/README.md`。
+
 ## 日常怎么用
 
 1. **你在 Orca 里只盯一条主线程**（Claude Code）。它是调度器，**不写代码**。
@@ -266,7 +294,8 @@ config/local.yaml
 
 ## 安装
 
-`install.sh` 做了这些事：建目录树、软链三份规则、把 `bin/` 加进 PATH、跑一次 `probe`。
+`install.sh` 做了这些事：建目录树、软链三份规则和 `contract-handoff` Skill、
+把 `bin/` 加进 PATH、跑一次 `probe`。
 它不改任何已有文件的内容，只加软链和 PATH 行（重复运行是幂等的）。
 
 ```bash

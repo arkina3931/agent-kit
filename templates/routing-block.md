@@ -1,4 +1,4 @@
-<!-- orchestration-kit:start version=0.5.0-orca-agy pstack=present -->
+<!-- orchestration-kit:start version=0.6.0-skills pstack=present -->
 ## Model routing
 
 主线程的模型是**总控**：拆需求、做决定、验收、给用户汇报。其余派出去。
@@ -32,7 +32,8 @@
 
 **全栈并行三条硬护栏：**
 
-1. 先冻契约（接口类型、错误码、空状态）再双开 worker；两方都不得私自改契约。
+1. 先冻契约（接口类型、错误码、空状态、目录白名单、验收命令）再双开 worker；
+   按 `contract-handoff` Skill 的模板写，两方都不得私自改契约。
 2. 简报写明各自可写目录：前端只许前端目录，后端只许后端目录。
 3. `agy-ask` 保持只读沙箱不动；写前端只走 `orca-worker --frontend`。
 

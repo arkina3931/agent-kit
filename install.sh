@@ -3,7 +3,7 @@
 #
 # 做四件事：
 #   1. 建目录树，给 bin/ 里的脚本加执行位
-#   2. 三份规则软链到各 CLI 读取的位置
+#   2. 三份规则与 contract-handoff Skill 软链到各 CLI 读取的位置
 #   3. 把 ~/.agent-kit/bin 加进 ~/.bashrc 的 PATH
 #   4. 跑一次 probe
 #
@@ -23,7 +23,7 @@ act() { if [ "$DRY" -eq 1 ]; then say "  [dry] $*"; else "$@"; fi; }
 [ -d "$KIT" ] || { say "找不到 $KIT"; exit 1; }
 
 say "== 1. 目录与权限 =="
-mkdir -p "$KIT"/{bin,rules,state,templates,schemas,state/agy,state/codex,state/orca}
+mkdir -p "$KIT"/{bin,rules,skills,state,templates,schemas,state/agy,state/codex,state/orca}
 chmod +x "$KIT"/bin/* 2>/dev/null
 say "  ok 目录就绪，脚本已加执行位"
 
@@ -40,9 +40,9 @@ fi
 
 say ""
 say "== 2. 规则文件软链 =="
-link_rule() {
+link_into() {
   local src="$1" dst="$2"
-  mkdir -p "$(dirname "$dst")"
+  [ "$DRY" -eq 1 ] || mkdir -p "$(dirname "$dst")"
   if [ -L "$dst" ]; then
     if [ "$(readlink -f "$dst")" = "$(readlink -f "$src")" ]; then
       say "  ok 已链接 $dst"
@@ -58,9 +58,16 @@ link_rule() {
   act ln -s "$src" "$dst"
   say "  ok $dst → $src"
 }
-link_rule "$KIT/rules/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
-link_rule "$KIT/rules/CODEX.md"  "${CODEX_HOME:-$HOME/.codex}/AGENTS.md"
-link_rule "$KIT/rules/GEMINI.md" "$HOME/.gemini/GEMINI.md"
+link_into "$KIT/rules/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
+link_into "$KIT/rules/CODEX.md"  "${CODEX_HOME:-$HOME/.codex}/AGENTS.md"
+link_into "$KIT/rules/GEMINI.md" "$HOME/.gemini/GEMINI.md"
+
+say ""
+say "== 2b. 私有 Skill 软链 =="
+# contract-handoff：前后端并行前冻结接口契约的模板。三端各一份，同一份源文件。
+link_into "$KIT/skills/contract-handoff" "$HOME/.claude/skills/contract-handoff"
+link_into "$KIT/skills/contract-handoff" "$HOME/.gemini/config/skills/contract-handoff"
+link_into "$KIT/skills/contract-handoff" "${CODEX_HOME:-$HOME/.codex}/skills/contract-handoff"
 
 say ""
 say "== 3. PATH =="

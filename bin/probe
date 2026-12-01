@@ -130,6 +130,15 @@ for c in codex agy jq bwrap git; do
 done
 command -v claude >/dev/null 2>&1 && pass "claude" || warn "claude 未安装"
 
+# agy-ask 用这个开关把 Skill 挡在只读顾问态之外；没有它就等于 Skill 会跟着加载。
+if command -v agy >/dev/null 2>&1; then
+  if agy --help 2>&1 | grep -q -- '--disable-slash-commands'; then
+    pass "agy 支持 --disable-slash-commands"
+  else
+    fail "agy 不支持 --disable-slash-commands：agy-ask 可能把 Skill 正文展开进只读顾问态"
+  fi
+fi
+
 # Orca：Linux 安装名是 orca-ide；Orca 托管终端会注入 ORCA_CLI_COMMAND。
 if orca_bin="$(ak_orca_bin 2>/dev/null)"; then
   pass "orca → $orca_bin"
@@ -188,7 +197,16 @@ fi
 
 if command -v claude >/dev/null 2>&1; then
   p="$(claude plugin list --json 2>/dev/null | jq -r '.[]? | select(.id|test("^pstack@")) | .installPath' | head -1)"
-  if [ -n "$p" ] && [ -d "$p" ]; then pass "pstack → $p"; else warn "pstack 未安装"; fi
+  en="$(claude plugin list --json 2>/dev/null | jq -r '.[]? | select(.id|test("^pstack@")) | .enabled' | head -1)"
+  if [ -n "$p" ] && [ -d "$p" ]; then
+    if [ "$en" = "true" ]; then
+      pass "pstack → $p"
+    else
+      warn "pstack 已安装但未启用（$p）：路由块里的 pstack 剧本暂时不生效"
+    fi
+  else
+    warn "pstack 未安装"
+  fi
 fi
 
 # ---- 3b. MCP 可见性 -------------------------------------------------------
@@ -205,7 +223,59 @@ printf '  info  claude=%s  codex=%s  gemini=%s\n' "$mcp_claude" "$mcp_codex" "$m
 [ "$mcp_codex" != "0" ] && warn "codex 有 $mcp_codex 个用户级 MCP：orca-worker / codex-worker 都会继承"
 [ "$mcp_gemini" != "0" ] && warn "gemini 有 $mcp_gemini 个 MCP：agy-ask 的 bwrap 只读沙箱可能让它启动失败"
 
-# ---- 3c. 攻坚通道 --------------------------------------------------------
+# ---- 3c. Skill 可见性 -----------------------------------------------------
+# Skill 元信息常驻上下文：主控按 Token 计费，多装一个每轮都在花钱。
+# 更危险的是流程型 Skill 会强制自建分支、抢写代码、自行合并，和 Orca 托管冲突。
+# 只报可见性，不判失败 —— 装什么最终是人拍板。agy-ask 用 --disable-slash-commands
+# 禁止 Skill 展开，但元信息仍会进上下文；这里看的是常驻在各 CLI 里的清单。
+head2 "Skill 可见性（仅可见性）"
+list_skills() {
+  # 跟随软链（Orca 的 orchestration 和本套件的 contract-handoff 都是软链），
+  # 跳过 .system 这类内置目录。
+  [ -d "$1" ] && find -L "$1" -mindepth 1 -maxdepth 1 -type d -name '[!.]*' -printf '%f\n' 2>/dev/null | sort
+  return 0
+}
+count_skills() {
+  if [ -z "$1" ]; then echo 0; else printf '%s\n' "$1" | wc -l | tr -d ' '; fi
+}
+claude_skills="$(list_skills "$HOME/.claude/skills")"
+# AGY 与 Codex 除了各自的 skills 目录，还会加载共享的 ~/.agents/skills；
+# 合并去重，同名只算一次。Claude 只认 ~/.claude/skills（共享项由 Orca 软链过去）。
+gemini_skills="$(
+  {
+    list_skills "$HOME/.gemini/config/skills"
+    list_skills "$HOME/.agents/skills"
+  } | sort -u
+)"
+codex_skills="$(
+  {
+    list_skills "$ETC/skills"
+    list_skills "$HOME/.agents/skills"
+  } | sort -u
+)"
+printf '  info  claude=%s  gemini=%s  codex=%s\n' \
+  "$(count_skills "$claude_skills")" "$(count_skills "$gemini_skills")" "$(count_skills "$codex_skills")"
+
+if [ "$(count_skills "$claude_skills")" -gt 3 ]; then
+  warn "claude 装了 $(count_skills "$claude_skills") 个 Skill：元信息常驻上下文，主控按 Token 计费，建议只留调度类"
+fi
+claude_risky="$(printf '%s\n' "$claude_skills" | grep -Ei 'frontend-design|react|vue|next|tailwind|webapp-testing|playwright|test-driven|using-git-worktrees|finishing-a-development-branch|executing-plans|subagent-driven|using-superpowers' || true)"
+[ -n "$claude_risky" ] && warn "claude 装了编码/Git 类 Skill，会诱导主控自己动手或私建工作树：$(printf '%s ' $claude_risky)"
+codex_risky="$(printf '%s\n' "$codex_skills" | grep -Ei 'using-superpowers|using-git-worktrees|finishing-a-development-branch|subagent-driven|dispatching-parallel|executing-plans' || true)"
+[ -n "$codex_risky" ] && warn "codex 装了流程/Git 类 Skill，会和 Orca 抢工作树或自行合并：$(printf '%s ' $codex_risky)"
+gemini_risky="$(printf '%s\n' "$gemini_skills" | grep -Ei 'using-git-worktrees|finishing-a-development-branch|subagent-driven' || true)"
+[ -n "$gemini_risky" ] && warn "gemini 装了 Git 流程类 Skill，会绕开 Orca 合并：$(printf '%s ' $gemini_risky)"
+
+for pair in "claude:$HOME/.claude/skills" "gemini:$HOME/.gemini/config/skills" "codex:$ETC/skills"; do
+  who="${pair%%:*}"; sdir="${pair#*:}"
+  if [ -f "$sdir/contract-handoff/SKILL.md" ]; then
+    pass "$who 有 contract-handoff"
+  else
+    warn "$who 没有 contract-handoff：前后端并行时契约只能靠口述，容易对不上"
+  fi
+done
+
+# ---- 3d. 攻坚通道 --------------------------------------------------------
 head2 "攻坚通道"
 WORKER_BACKEND="${AK_WORKER_BACKEND:-}"
 case "$WORKER_BACKEND" in

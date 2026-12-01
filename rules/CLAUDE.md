@@ -81,8 +81,9 @@ agy-ask <仓库> "定位实现 X 需要改的文件路径、关键函数签名�
 
 全栈功能要前后端同时开工时，按这个顺序来，否则字段对不上、文件互相踩：
 
-1. **先冻契约，再双开**：主控先把接口契约定死（TypeScript interface / OpenAPI / Pydantic Schema、
-   错误码、空状态约定），同一份契约同时写进两份简报，然后并行起两个 `new-child` worker。
+1. **先冻契约，再双开**：按 `contract-handoff` Skill 的模板把接口定死
+   （`~/.agent-kit/skills/contract-handoff/SKILL.md`：接口、错误码、空态、目录白名单、验收命令），
+   同一份契约原文同时写进两份简报，然后并行起两个 `new-child` worker。
    两方都**严禁私自改契约**；发现不合理只能写进「没做 / 留给主控」。
 2. **目录写边界写进简报**：前端 worker 只许写前端目录（`frontend/`、`src/components/`、
    `src/pages/`、`src/styles/`），后端 worker 只许写后端目录（`api/`、`backend/`、`db/`、`core/`）。

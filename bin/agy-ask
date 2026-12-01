@@ -181,12 +181,16 @@ run_once() {
   local line
   while IFS= read -r line; do bargs+=("$line"); done < <(sandbox_args)
 
+  # 禁用斜杠命令与 Skill 展开：Skill 正文不会被注入，避免它照着
+  # 「写文件 / 起浏览器」的流程走。元信息仍在上下文里，不是零成本；
+  # bwrap 的内核只读仍是最后一道。前端施工类 Skill 留给 Orca 的 Antigravity worker。
   local -a cmd=(agy -p "$PROMPT"
     --add-dir "$DIR"
     --model "$FULL_MODEL"
     --output-format json
     --dangerously-skip-permissions
-    --settings "$SETTINGS")
+    --settings "$SETTINGS"
+    --disable-slash-commands)
   [ -n "$RESUME" ] && cmd+=(--conversation "$RESUME")
 
   {

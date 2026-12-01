@@ -8,10 +8,12 @@
 #
 # 用法：
 #   agy-ask [选项] <目录> "<任务>"
+#   agy-ask --recon <仓库> "定位实现 X 要改的文件、签名和约束"   # 派活前侦察
 #   agy-ask --copy <目录> "<目标用户 + 任务 + 当前文案>"
 #   agy-ask --resume <conversation_id> <目录> "<追加>"
 #
 # 选项：
+#   --recon           侦察模式：只给文件路径、签名、约束，≤20 行，不给方案
 #   --copy            文案模式：改界面 / 产品文案与交互，不评架构
 #   --plan            方案模式（默认）：架构、数据模型、整体改法、头脑风暴
 #   --risk            风险模式：专挑边界漏洞、并发、状态机、安全
@@ -47,6 +49,7 @@ while [ $# -gt 0 ]; do
     --copy) MODE="copy"; shift ;;
     --plan) MODE="plan"; shift ;;
     --risk) MODE="risk"; shift ;;
+    --recon) MODE="recon"; shift ;;
     --model) [ $# -ge 2 ] || die "--model 需要参数"; MODEL_OVERRIDE="$2"; shift 2 ;;
     --effort) [ $# -ge 2 ] || die "--effort 需要参数"; EFFORT_OVERRIDE="$2"; shift 2 ;;
     --resume) [ $# -ge 2 ] || die "--resume 需要参数"; RESUME="$2"; shift 2 ;;
@@ -66,6 +69,8 @@ ak_load_models
 case "$MODE" in
   copy) ak_slot AK_GEMINI_COPY_MODEL AK_GEMINI_COPY_EFFORT ;;
   risk) ak_slot AK_GEMINI_RISK_MODEL AK_GEMINI_RISK_EFFORT ;;
+  # 侦察用方案槽位：同样是"读代码 + 理解结构"，档位足够。
+  recon) ak_slot AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT ;;
   *)    ak_slot AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT ;;
 esac
 MODEL="${MODEL_OVERRIDE:-$AK_MODEL}"
@@ -96,10 +101,30 @@ log="$STATE/${run_id}.log"
 case "$MODE" in
   copy) ROLE='你在给一个已经写出一版文案的团队做界面文案与交互顾问。你只改文案和交互，不评架构、不写代码。' ;;
   risk) ROLE='你在给一个已经成型的方案做对抗性评估，专找边界漏洞：并发、状态机、失败重试、权限、数据一致性、不可逆迁移。不要复述方案。' ;;
+  recon) ROLE='你是代码侦察兵。你在给一个按 Token 计费的主控做前期侦察，他读大文件很贵，所以你的输出必须短且全是事实。' ;;
   *)    ROLE='你是独立出方案的军师，负责架构选型、数据模型、整体改法、产品方向和头脑风暴。你只看得到任务描述和这个目录里的代码。' ;;
 esac
 
-PROMPT="$ROLE
+if [ "$MODE" = "recon" ]; then
+  # 侦察模式：给的是清单，不是报告。主控要拿它去派活，长度和准确性都直接影响成本。
+  PROMPT="$ROLE
+
+硬性要求（违反即视为无效回答）：
+1. 只读。不要创建、修改、删除任何文件。
+2. **只给事实**：文件路径、关键函数签名、调用关系、约束条件。不给方案、不给建议、不评好坏。
+3. **总长不超过 20 行**。主控要的是清单，不是报告。
+4. 路径必须是真的读到的。编一个不存在的路径，下游的 Codex 会白跑一轮。
+5. 用这个格式，每行一条，直接写，不要小标题和客套话：
+
+<文件路径>:<行号>  <关键内容一句话>
+<文件路径>:<行号>  <关键内容一句话>
+约束：<必须遵守的约定>
+推测项：<没确认的事 + 用什么命令能确认>
+
+任务：
+$TASK"
+else
+  PROMPT="$ROLE
 
 硬性要求（违反即视为无效回答）：
 1. 只读。不要创建、修改、删除任何文件。要验证就读代码、读配置、跑只读命令。
@@ -125,6 +150,7 @@ PROMPT="$ROLE
 
 任务：
 $TASK"
+fi
 
 # 只读命令白名单：够它自己查代码和跑只读检查，写操作一个都没有。
 SETTINGS='{"permissions":{"allow":["command(ls*)","command(cat *)","command(head *)","command(tail *)","command(wc *)","command(grep *)","command(rg *)","command(find *)","command(sed -n*)","command(awk *)","command(file *)","command(du *)","command(tree *)","command(git status*)","command(git log*)","command(git diff*)","command(git show*)","command(git grep*)","command(git branch*)","command(git worktree list*)","command(pwd)","command(echo *)","command(date*)","command(node --version)","command(npm ls*)","command(python3 -c *)","command(python3 --version)","command(cargo check*)","command(go vet*)"]}}'

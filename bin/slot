@@ -11,7 +11,7 @@
 #   slot <槽位> --effort  只输出档位
 #   slot --list           列出所有槽位
 #
-# 槽位：worker | review | gemini-plan | gemini-copy | gemini-risk
+# 槽位：worker | frontend | review | gemini-plan | gemini-copy | gemini-risk
 #
 # 退出码：0 成功；1 配置错误或槽位不存在。
 
@@ -31,7 +31,8 @@ FIELD=""
 case "${1:-}" in
   ""|-h|--help) usage ;;
   --list)
-    printf 'worker       Codex 攻坚（AK_WORKER_*）\n'
+    printf 'worker       Codex 后端/攻坚（AK_WORKER_*）\n'
+    printf 'frontend     AGY 前端实现（AK_FRONTEND_*）\n'
     printf 'review       Codex 审查（AK_REVIEW_*）\n'
     printf 'gemini-plan  Gemini 方案（AK_GEMINI_PLAN_*）\n'
     printf 'gemini-copy  Gemini 文案（AK_GEMINI_COPY_*）\n'
@@ -49,6 +50,7 @@ esac
 
 case "$SLOT" in
   worker)      ak_slot AK_WORKER_MODEL AK_WORKER_EFFORT ;;
+  frontend)    ak_slot AK_FRONTEND_MODEL AK_FRONTEND_EFFORT ;;
   review)      ak_slot AK_REVIEW_MODEL AK_REVIEW_EFFORT ;;
   gemini-plan) ak_slot AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT ;;
   gemini-copy) ak_slot AK_GEMINI_COPY_MODEL AK_GEMINI_COPY_EFFORT ;;
@@ -68,7 +70,7 @@ esac
 # Orca 的 worker-start 原生支持 --agent / --model / --effort，不需要再拼 provider options。
 # agent id 取自 models.env；Codex 槽位用 AK_ORCA_AGENT，Gemini 槽位用 AK_ORCA_GEMINI_AGENT。
 case "$SLOT" in
-  gemini-*)
+  frontend|gemini-*)
     AGENT="${AK_ORCA_GEMINI_AGENT:-antigravity}"
     ;;
   *)

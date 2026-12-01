@@ -16,6 +16,7 @@
 #
 # 选项：
 #   --name <名字>       新工作树的名字，默认从任务摘要生成
+#   --frontend          前端实现：用 AK_FRONTEND_* 槽位，派给 Antigravity
 #   --current           在当前位置干活，不新建工作树（只读/轻任务才用）
 #   --agent <id>        Orca agent id，默认取 models.env 的 AK_ORCA_AGENT
 #   --model <id>        覆盖 models.env 的 AK_WORKER_MODEL
@@ -44,6 +45,7 @@ usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
 
 NAME=""
 CURRENT=0
+FRONTEND=0
 AGENT_OVERRIDE=""
 MODEL_OVERRIDE=""
 EFFORT_OVERRIDE=""
@@ -56,6 +58,7 @@ RAW=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) [ $# -ge 2 ] || die "--name 需要参数"; NAME="$2"; shift 2 ;;
+    --frontend) FRONTEND=1; shift ;;
     --current) CURRENT=1; shift ;;
     --agent) [ $# -ge 2 ] || die "--agent 需要参数"; AGENT_OVERRIDE="$2"; shift 2 ;;
     --model) [ $# -ge 2 ] || die "--model 需要参数"; MODEL_OVERRIDE="$2"; shift 2 ;;
@@ -134,8 +137,14 @@ if [ -n "$RESUME" ]; then
 fi
 
 # 派新活：准备型号槽位。
-ak_slot AK_WORKER_MODEL AK_WORKER_EFFORT
-AGENT="${AGENT_OVERRIDE:-${AK_ORCA_AGENT:-}}"
+if [ "$FRONTEND" -eq 1 ]; then
+  ak_slot AK_FRONTEND_MODEL AK_FRONTEND_EFFORT
+  DEFAULT_AGENT="${AK_ORCA_GEMINI_AGENT:-antigravity}"
+else
+  ak_slot AK_WORKER_MODEL AK_WORKER_EFFORT
+  DEFAULT_AGENT="${AK_ORCA_AGENT:-codex}"
+fi
+AGENT="${AGENT_OVERRIDE:-$DEFAULT_AGENT}"
 MODEL="${MODEL_OVERRIDE:-$AK_MODEL}"
 EFFORT="${EFFORT_OVERRIDE:-$AK_EFFORT}"
 ak_check_effort "$EFFORT" "--effort"
@@ -155,6 +164,12 @@ if [ "$NO_BRIEF" -eq 1 ]; then
   spec_args=(--spec "$MSG")
 else
   {
+    if [ "$FRONTEND" -eq 1 ]; then
+      # Antigravity 会读到全局 GEMINI.md 里的只读顾问规则，这里必须显式声明
+      # 本次是「模式 B：前端实现」，否则它会犹豫是否可以写文件。
+      printf '你在模式 B：前端实现态（Orca worker）。遵守 ~/.gemini/GEMINI.md 的模式 B 边界：\n'
+      printf '只改简报允许的前端目录，不碰后端，不改已冻结契约，不臆造后端字段，不引入未批准依赖。\n\n'
+    fi
     printf '%s\n' "$MSG"
     printf '\n完成任务后必须发 worker_done 汇报；不要发进度邮件。\n'
   } >"$brief"

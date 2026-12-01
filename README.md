@@ -5,8 +5,8 @@
 | 引擎 | 计费 | 位置 |
 | --- | --- | --- |
 | Claude Code | **按 Token 计费**（DeepSeek API） | 极薄调度器：侦察派活、跑壳命令、验收、汇报 |
-| Gemini Pro | 包月订阅（Antigravity） | 军师 + 侦察兵：扫仓库、方案发散、视觉方向、界面文案 |
-| ChatGPT Pro | 包月订阅（Codex CLI） | 执行层：**全部代码编写**、疑难排错、合并前审查 |
+| Gemini Pro | 包月订阅（Antigravity） | 军师 + 侦察兵 + **前端实现**：扫仓库、方案发散、视觉/文案、页面与组件 |
+| ChatGPT Pro | 包月订阅（Codex CLI） | 执行层：**后端/算法/排错**，以及**全部代码的合并前审查** |
 
 **计费结构决定分工。** 只有主控在花钱，另外两家都是包月订阅，
 所以重上下文阅读、重推理编码全部下沉给订阅层，主控只保留最轻的调度与验收。
@@ -226,8 +226,8 @@ codex-review --effort max          # 临时指定档位
 3. **大方案**：它自己写一版，同时后台 `agy-ask` 让 Gemini 独立出一版，
    然后核实 Gemini 的「推测项」，合成【共识 / 采纳 / 分歧】给你拍板。
 4. **前端和文案**：它先出一版，再用 `agy-ask --copy` 请 Gemini 当顾问改。
-   视觉规范和文案定了之后，落地派给 Codex。
-5. **所有代码改动**（含几行小改、修审查意见）：Orca 会话内 `orca-worker` 派活（默认 new-child，
+   视觉规范和文案定了之后，前端页面/组件/样式用 `orca-worker --frontend` 派给 Antigravity。
+5. **代码改动**：前端用 `orca-worker --frontend`，后端用 `orca-worker`（默认 new-child，
    Orca 自动建树并纳管）；外部终端用 `worktree-new` + `codex-worker`。
    测试、构建、装依赖、提交由主控执行，但输出只留末尾 30 行。
 6. **合并前**：`codex-review`。两轮不过就弹给你。

@@ -95,7 +95,7 @@ apply_block "$ROOT/AGENTS.md" "$BLOCK" replace
 # CLAUDE.md 只放指针，避免和全局规则重复占上下文。
 PTR="$(mktemp)"
 cat >"$PTR" <<'EOF'
-<!-- orchestration-kit:start version=0.2.0-t3 -->
+<!-- orchestration-kit:start version=0.4.0-orca -->
 ## Model routing
 派活、委派、合并前审查之前，先读 AGENTS.md 的 "Model routing" 一节。它规定每个角色用哪个模型、怎么起。
 全局规则在 ~/.claude/CLAUDE.md。本仓库的约定写在这个 AGENTS.md 里，与全局冲突时以本仓库为准。

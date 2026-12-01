@@ -128,44 +128,45 @@ for c in codex agy jq bwrap git; do
   fi
 done
 command -v claude >/dev/null 2>&1 && pass "claude" || warn "claude 未安装"
-command -v t3 >/dev/null 2>&1 && pass "t3" || warn "t3 未装（脚本派活照常可用）"
+
+# Orca：Linux 安装名是 orca-ide；Orca 托管终端会注入 ORCA_CLI_COMMAND。
+if orca_bin="$(ak_orca_bin 2>/dev/null)"; then
+  pass "orca → $orca_bin"
+else
+  warn "找不到 orca / orca-ide：oraca-worker 不可用，攻坚只能走 codex-worker --direct"
+fi
 
 # ---- 3. 脚本与规则 -------------------------------------------------------
 head2 "派活脚本与规则"
-for s in agy-ask codex-worker codex-review worktree-new project-init slot; do
+for s in agy-ask codex-worker orca-worker codex-review worktree-new project-init slot; do
   if [ -x "$KIT/bin/$s" ]; then pass "$s"; else fail "$s 缺失或不可执行"; fi
 done
 [ -f "$KIT/schemas/review.json" ] && pass "review schema" || fail "review schema 缺失"
 
-# slot 是 delegate_task 的型号桥。它输出的 provider 必须在 T3 里真的存在，
-# 否则主控照着贴 origin 会报错，而错误要到派活那一刻才出现。
-T3_BASE="${AK_T3_BASE_DIR:-$HOME/.t3}"
-if [ -x "$KIT/bin/slot" ]; then
-  t3_providers="$(python3 -I -c "
-import json
-try:
-    d=json.load(open('$T3_BASE/userdata/model-manifest.json'))
-    print(' '.join(d['manifest']['providers'].keys()))
-except Exception:
-    pass
-" 2>/dev/null)"
+# slot 输出的 agent 必须是 Orca 实际装了的 agent id，否则派活那一刻才报错。
+if [ -x "$KIT/bin/slot" ] && [ -n "${orca_bin:-}" ]; then
+  installed_agents="$(timeout 20 "$orca_bin" agent installed --json 2>/dev/null | jq -r '.result.agents[].id' 2>/dev/null | tr '\n' ' ')"
   slot_ok=1
   for s in worker review gemini-plan gemini-copy gemini-risk; do
-    j="$(AK_T3_BASE_DIR="$T3_BASE" "$KIT/bin/slot" "$s" 2>/dev/null)" || { fail "slot $s 执行失败"; slot_ok=0; continue; }
-    if ! printf '%s' "$j" | jq -e '.providerInstanceId and .model' >/dev/null 2>&1; then
-      fail "slot $s 输出不是合法 target JSON：$j"; slot_ok=0
+    j="$("$KIT/bin/slot" "$s" 2>/dev/null)" || { fail "slot $s 执行失败"; slot_ok=0; continue; }
+    if ! printf '%s' "$j" | jq -e '.agent and .model and .effort' >/dev/null 2>&1; then
+      fail "slot $s 输出不是合法 agent/model/effort JSON：$j"; slot_ok=0
     fi
   done
-  if [ "$slot_ok" -eq 1 ] && [ -n "$t3_providers" ]; then
-    missing=""
-    for s in worker gemini-plan; do
-      p="$(AK_T3_BASE_DIR="$T3_BASE" "$KIT/bin/slot" "$s" 2>/dev/null | jq -r '.providerInstanceId // empty')"
-      case " $t3_providers " in *" $p "*) ;; *) missing="$missing $s:$p" ;; esac
-    done
-    if [ -z "$missing" ]; then
-      pass "slot 输出可用（provider 都在 T3 里：$t3_providers）"
+  if [ "$slot_ok" -eq 1 ]; then
+    if [ -z "$installed_agents" ]; then
+      warn "拿不到 orca agent installed，跳过 agent 存在性校验"
     else
-      fail "slot 指向的 provider 在 T3 里不存在：$missing（T3 有：$t3_providers）"
+      missing=""
+      for s in worker gemini-plan; do
+        a="$("$KIT/bin/slot" "$s" 2>/dev/null | jq -r '.agent // empty')"
+        case " $installed_agents " in *" $a "*) ;; *) missing="$missing $s:$a" ;; esac
+      done
+      if [ -z "$missing" ]; then
+        pass "slot 的 agent 都在 Orca 里（$installed_agents）"
+      else
+        fail "slot 指向的 agent 不在 Orca 里：$missing（已装：$installed_agents）"
+      fi
     fi
   fi
 fi
@@ -200,34 +201,36 @@ mcp_gemini="$( [ -f "$HOME/.gemini/config/mcp_config.json" ] \
   || echo 0)"
 mcp_gemini="${mcp_gemini:-0}"
 printf '  info  claude=%s  codex=%s  gemini=%s\n' "$mcp_claude" "$mcp_codex" "$mcp_gemini"
-[ "$mcp_codex" != "0" ] && warn "codex 有 $mcp_codex 个用户级 MCP：codex-worker 走 T3 时它们会跟着进线程"
+[ "$mcp_codex" != "0" ] && warn "codex 有 $mcp_codex 个用户级 MCP：orca-worker / codex-worker 都会继承"
 [ "$mcp_gemini" != "0" ] && warn "gemini 有 $mcp_gemini 个 MCP：agy-ask 的 bwrap 只读沙箱可能让它启动失败"
 
 # ---- 3c. 攻坚通道 --------------------------------------------------------
 head2 "攻坚通道"
 WORKER_BACKEND="${AK_WORKER_BACKEND:-}"
 case "$WORKER_BACKEND" in
-  t3)
-    pass "AK_WORKER_BACKEND=t3（线程进面板，手机可见）"
-    if command -v t3 >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
-      t3p="$(jq -r '.port // empty' "${AK_T3_BASE_DIR:-$HOME/.t3}/userdata/server-runtime.json" 2>/dev/null)"
-      if [ -n "$t3p" ] && curl -sS -o /dev/null --max-time 3 "http://127.0.0.1:$t3p" 2>/dev/null; then
-        pass "T3 服务可达（端口 $t3p）"
+  orca)
+    pass "AK_WORKER_BACKEND=orca（工作树与 Diff 由 Orca 纳管）"
+    if [ -z "${orca_bin:-}" ]; then
+      fail "AK_WORKER_BACKEND=orca 但找不到 orca / orca-ide"
+    elif ak_orca_ready; then
+      pass "Orca runtime 可达（$orca_bin）"
+      if [ "${ORCA_CLI_COMMAND:-}" = "" ]; then
+        warn "当前不在 Orca 托管终端里（ORCA_CLI_COMMAND 未注入）：oraca-worker 仍可调，但主控拿不到唤醒"
       else
-        fail "T3 服务不可达（端口 ${t3p:-未知}）：codex-worker 会硬失败，不会静默回退"
+        pass "在 Orca 托管终端里（ORCA_CLI_COMMAND 已注入）"
       fi
     else
-      fail "AK_WORKER_BACKEND=t3 但缺少 t3 或 curl"
+      fail "Orca runtime 不可达：orca-worker 会硬失败，不会静默回退"
     fi
     ;;
   direct)
-    warn "AK_WORKER_BACKEND=direct：无面板，手机上只能等最终结果"
+    warn "AK_WORKER_BACKEND=direct：无面板，Orca 会话里请改用 orca-worker"
     ;;
   "")
-    fail "AK_WORKER_BACKEND 为空，codex-worker 会拒绝启动"
+    fail "AK_WORKER_BACKEND 为空，脚本会拒绝启动"
     ;;
   *)
-    fail "AK_WORKER_BACKEND=$WORKER_BACKEND 不合法（只能 t3 或 direct）"
+    fail "AK_WORKER_BACKEND=$WORKER_BACKEND 不合法（只能 orca 或 direct）"
     ;;
 esac
 

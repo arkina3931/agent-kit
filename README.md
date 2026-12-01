@@ -1,4 +1,4 @@
-# agent-kit — T3 Code 三模型工作流
+# agent-kit — Orca 三模型工作流
 
 本机三套引擎各干各的强项，总控只跟你一个人说话。
 
@@ -17,17 +17,18 @@
 ```text
 ~/.agent-kit/
 ├── models.env            唯一真相来源：所有型号与思考强度都在这里
-├── lib.sh                读配置、校验槽位（被 bin/ source）
-├── roles.md              角色与边界（三模型的真实强弱项、派活成本线）
+├── lib.sh                读配置、校验槽位、解析 Orca CLI（被 bin/ source）
+├── roles.md              角色与边界（三模型的真实强弱项、计费分工）
 ├── README.md             本文件
 ├── bin/
-│   ├── agy-ask           Gemini 只读提问（方案 / 文案 / 风险）
-│   ├── codex-worker      Codex 工作树沙箱执行
+│   ├── agy-ask           Gemini 只读提问（侦察 / 方案 / 文案 / 风险）
+│   ├── orca-worker       Orca 会话内派活（worker-start，工作树由 Orca 纳管）
+│   ├── codex-worker      外部终端派活（codex exec，内核沙箱）
 │   ├── codex-review      合并前分级审查，最多两轮
-│   ├── worktree-new      为一次派活单开工作树
+│   ├── worktree-new      外部终端单开工作树（Orca 会话内拒绝，交给 Orca）
 │   ├── project-init      把路由块写进某个仓库（AGENTS.md + CLAUDE.md 指针）
-│   ├── slot              把 models.env 的槽位翻译成 delegate_task 的 target JSON
-│   └── probe             开工前探测：槽位是否还指向真实可用的模型
+│   ├── slot              把 models.env 的槽位翻译成 agent/model/effort JSON
+│   └── probe             开工前探测：Orca 状态、槽位、脚本是否齐全
 ├── rules/
 │   ├── CLAUDE.md         → ~/.claude/CLAUDE.md（主控 + 路由表）
 │   ├── CODEX.md          → ~/.codex/AGENTS.md（执行与审查纪律）
@@ -121,64 +122,48 @@ agy-ask --bg ...                                  # 后台跑
 
 | 你在哪 | 用什么 | 为什么 |
 |---|---|---|
-| T3 托管线程（有 `delegate_task`） | `delegate_task` | 原生父子线程树，手机可见，完成自动唤醒，不用轮询 |
-| 外部终端 / SSH（没有） | `codex-worker` | 脚本侧没有别的路 |
-
-`delegate_task` 的 `target` **不要手写型号**，用桥接脚本：
+| Orca 会话内（`ORCA_CLI_COMMAND` 非空） | `orca-worker` | 工作树与 Diff 由 Orca 纳管，跑完自动唤醒，不用轮询 |
+| 外部终端 / SSH（没有） | `codex-worker` | 脚本侧没有面板 |
 
 ```bash
-slot worker        # {"providerInstanceId":"codex","model":"...","options":{"reasoningEffort":"..."}}
-slot review --model
+# Orca 会话内（默认 new-child，Orca 自己建工作树）
+orca-worker "<任务+接口+验收>"
+orca-worker --current "<只读或轻量任务>"       # 共用当前工作树
+orca-worker --resume <dispatch_id> "<追加>"
+orca-worker --read <dispatch_id>
+
+# 外部终端
+worktree-new myrepo feat-x
+codex-worker /path/to/repo.worktrees/feat-x "<任务>"
+codex-worker --resume <threadId> <工作树> "<追加>"
+codex-worker --readonly <目录> "<简报>"
+```
+
+型号和档位由脚本从 `models.env` 注入（`orca-worker` 传给 `--model/--effort`，
+`codex-worker` 传给 `codex exec`），不需要手写。
+
+`slot worker` 可以单独查看槽位解析结果：
+
+```bash
+slot worker        # {"agent":"codex","model":"...","effort":"..."}
 slot --list        # 全部槽位
 ```
 
-`slot` 读的是 `models.env`，所以「delegate 会绕开单点真相」这个问题被堵上了。
-`probe` 仍会扫描 `rules/` 和 `templates/` 里有没有人把型号写回去。
+### 两条通道的能力边界
 
-T3 里派攻坚时记住三条：
+| 能力 | `orca-worker` | `codex-worker` |
+|---|---|---|
+| 面板可见 / Diff | ✅ Orca 纳管 | ❌ |
+| 跑完自动唤醒 | ✅ `worker_done` | 同步等待 |
+| **内核级只读** | ❌（`runtimeMode` 窄模式是「要审批」，不是只读） | ✅ `-s read-only` |
+| 工作树沙箱 | Orca 纳管 | `workspace-write` 固定 |
 
-- `isolation: "worktree"` —— 需要独立工作树时必须传。不传默认 `shared`，和父线程抢同一份文件。
-- 默认异步，**别加 `mode: "wait"`**。工具自己写着：完成会唤醒本线程，不要等、不要轮询。
-- `role` 按性质填：`implementation` / `research` / `review` / `design` / `test` / `general`。
+所以：**只读会诊永远用 `codex-worker --readonly`**；写代码在 Orca 会话内优先 `orca-worker`。
 
-`agy-ask` 和 `codex-review` **不迁**：前者靠 bwrap 内核只读，后者靠两轮上限、升档和 flock，
-`delegate_task` 一个都给不了。
+`orca-worker` 在 Orca runtime 不可达时硬失败，不静默回退 —— 回退会让面板里看不到任务。
 
-### codex-worker — 外部终端让 Codex 干活
-
-```bash
-worktree-new myrepo feat-x          # 先单开一个工作树
-codex-worker /path/to/repo.worktrees/feat-x "<任务+接口+验收>"
-codex-worker --resume <threadId> <工作树> "<追加>"
-codex-worker --no-wait <工作树> "<长任务>"          # 起了线程就返回
-codex-worker --direct <工作树> "<任务>"             # 单次走黑盒
-codex-worker --readonly <目录> "<简报>"             # 只读会诊（强制 direct）
-```
-
-**默认走 T3 通道。** 线程落在 T3 Code 面板里，手机上能实时看进度、翻 Diff、随时接管。
-型号和档位仍由 `models.env` 通过 `--model` 和 `--option reasoningEffort` 显式传，
-所以「面板可见」和「单点锁型号」两全。
-
-分两段跑，这是避开 Bash 超时的关键：
-
-1. `t3 thread start` 不带 `--wait`，**2 秒内**拿回 threadId（实测）
-2. 轮询 `t3 thread show` 直到 `status=completed`，取最后一条 assistant 消息
-
-直接 `--wait` 会把整个攻坚任务塞进一次调用，`xhigh` 跑 15 分钟必然撞超时。
-
-关键设计：**绝不裸跑 `codex exec`。** 它默认完全访问。
-
-| 通道 | 只读保护 | 面板可见 | 何时用 |
-|---|---|---|---|
-| `t3`（默认） | 只有 provider 自己的权限模式 | 有 | 常规攻坚，尤其是你要在手机上盯 |
-| `direct` | **内核级** `-s read-only` / `workspace-write` | 无 | `--readonly` 会诊、SSH 无头、T3 没起 |
-
-`--readonly` 会自动切到 `direct` —— T3 里没有内核级只读保护，不能让「只读」变成「可写」。
-
-**T3 不可达时硬失败，绝不回退。** 配置说 `t3` 却没连上，脚本 `exit 1` 并告诉你端口。
-静默退回黑盒，你在手机上会以为任务还在跑。
-
-简报里强制要求它改完自己跑一遍验证，并按「做了什么 / 验证 / 没做」三段汇报。
+`codex-worker` 会拦住同工作树的并发派发：上一个 `codex exec` 还活着时直接拒绝，
+确认它真的死了才用 `--force-new`。Bash 超时杀掉进程后**不要直接重跑**。
 
 ### codex-review — 合并前的最后一道关
 
@@ -236,16 +221,17 @@ codex-review --effort max          # 临时指定档位
 
 ## 日常怎么用
 
-1. **你在 T3 Code 里只盯一条主线程**（Claude Code）。它是调度器，**不写代码**。
+1. **你在 Orca 里只盯一条主线程**（Claude Code）。它是调度器，**不写代码**。
 2. **派活前先侦察**：不清楚涉及哪些文件时，它先 `agy-ask` 扫仓库拿一份 ≤20 行的文件与接口清单。
 3. **大方案**：它自己写一版，同时后台 `agy-ask` 让 Gemini 独立出一版，
    然后核实 Gemini 的「推测项」，合成【共识 / 采纳 / 分歧】给你拍板。
 4. **前端和文案**：它先出一版，再用 `agy-ask --copy` 请 Gemini 当顾问改。
    视觉规范和文案定了之后，落地派给 Codex。
-5. **所有代码改动**（含几行小改、修审查意见）：`worktree-new` 开工作树，派给 Codex。
+5. **所有代码改动**（含几行小改、修审查意见）：Orca 会话内 `orca-worker` 派活（默认 new-child，
+   Orca 自动建树并纳管）；外部终端用 `worktree-new` + `codex-worker`。
    测试、构建、装依赖、提交由主控执行，但输出只留末尾 30 行。
 6. **合并前**：`codex-review`。两轮不过就弹给你。
-7. **测试挂了或审查报 BLOCKER**：回派给原 Codex 线程（`--resume` / `t3 thread send`），主控不自己改。
+7. **测试挂了或审查报 BLOCKER**：回派给原 Codex worker（`orca-worker --resume` / `codex-worker --resume`），主控不自己改。
 8. **被纠正过的错**：让 Codex 当场写成类型检查、Linter 规则或守卫测试，而不是往提示词里再堆一句。
 
 ## 装进某个项目
@@ -259,6 +245,24 @@ project-init --remove     # 卸掉
 
 重复运行就地替换，不会叠加；标记外的内容一个字都不动。这和 orchestration-kit 的
 `<!-- orchestration-kit:start -->` 机制一致，所以两边可以共存。
+
+### Orca 下的项目配置（可选）
+
+Orca 新建子工作树时不会带上 gitignore 文件。需要每个工作树都有独立副本的本地配置
+（`.env`、本地路径配置）时，在仓库根放一份 `.worktreeinclude`，一行一个字面路径
+（不支持 glob）：
+
+```text
+.env
+config/local.yaml
+```
+
+大体积、且多个工作树可以共用的目录（缓存、只读数据集）放进 `orca.yaml` 的
+`worktree.sharedDirectories`。注意 Linux 下它是软链接：不要对共享目录跑 `git add -A`，
+也不要让两个工作树同时往里写。
+
+`~/.claude/settings.json` 里的 Orca hooks 由 Orca 自己维护；如果还有别的工具也写 hooks，
+迁移前后 `diff` 一次，确认是合并而不是覆盖。
 
 ## 安装
 

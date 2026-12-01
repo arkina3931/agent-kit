@@ -23,7 +23,7 @@ act() { if [ "$DRY" -eq 1 ]; then say "  [dry] $*"; else "$@"; fi; }
 [ -d "$KIT" ] || { say "找不到 $KIT"; exit 1; }
 
 say "== 1. 目录与权限 =="
-mkdir -p "$KIT"/{bin,rules,state,templates,schemas,state/agy,state/codex}
+mkdir -p "$KIT"/{bin,rules,state,templates,schemas,state/agy,state/codex,state/orca}
 chmod +x "$KIT"/bin/* 2>/dev/null
 say "  ok 目录就绪，脚本已加执行位"
 

@@ -42,6 +42,31 @@ ak_check_effort() {
   ak_die "$src 的档位 '$e' 不合法（可选：$AK_EFFORT_LEVELS）"
 }
 
+# 解析 Orca CLI。
+# Orca 托管终端会注入 ORCA_CLI_COMMAND；外部终端里 Linux 的安装名常是 orca-ide
+# （避免和 GNOME 屏幕阅读器 /usr/bin/orca 撞名）。
+# 顺序：ORCA_CLI_COMMAND → orca → orca-ide。全找不到返回非零。
+ak_orca_bin() {
+  local c
+  for c in "${ORCA_CLI_COMMAND:-}" orca orca-ide; do
+    [ -n "$c" ] || continue
+    if command -v "$c" >/dev/null 2>&1; then
+      command -v "$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Orca runtime 是否可达。用 `orca status --json` 的 app.running 与 runtime.reachable。
+ak_orca_ready() {
+  local bin out
+  bin="$(ak_orca_bin)" || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  out="$(timeout 15 "$bin" status --json 2>/dev/null)" || return 1
+  printf '%s' "$out" | jq -e '.result.app.running == true and .result.runtime.reachable == true' >/dev/null 2>&1
+}
+
 # Gemini 的档位写在模型 id 末尾，所以合起来。
 # 基础名已经带档位后缀时以基础名为准，并检查两者是否打架。
 ak_gemini_id() {

@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# orca-worker — 在 Orca 会话里把攻坚任务派给 Codex worker。
+#
+# 和 codex-worker 的分工：
+#   - orca-worker   Orca 会话内用。工作树、终端、Diff 面板都由 Orca 纳管，
+#                   跑完 Orca 会唤醒主控。不轮询、不等待。
+#   - codex-worker  外部终端 / SSH 用，走 codex exec（direct），没有面板。
+#
+# 型号与档位从 models.env 读，不手写；简报写到仓库外的 state/orca/，
+# 不污染 git status。
+#
+# 用法：
+#   orca-worker [选项] "<任务>"
+#   orca-worker --resume <dispatch_id> "<追加>"
+#   orca-worker --read <dispatch_id>
+#
+# 选项：
+#   --name <名字>       新工作树的名字，默认从任务摘要生成
+#   --current           在当前位置干活，不新建工作树（只读/轻任务才用）
+#   --agent <id>        Orca agent id，默认取 models.env 的 AK_ORCA_AGENT
+#   --model <id>        覆盖 models.env 的 AK_WORKER_MODEL
+#   --effort <level>    覆盖 models.env 的 AK_WORKER_EFFORT
+#   --title <文字>      面板里显示的任务标题
+#   --resume <dispatch> 给已有 worker 追加任务；会返回新的 dispatch ID，下次用它
+#   --read <dispatch>   读取该 worker 的最近输出
+#   --no-brief          不写简报文件，直接把任务文本作为 spec
+#   --raw               只打印 worker-start 的原始 JSON
+#   -h, --help
+#
+# 环境变量：
+#   AGENT_KIT           默认 ~/.agent-kit
+#   ORCA_CLI_COMMAND    Orca 托管终端会自动注入；外部终端按 orca → orca-ide 解析
+#
+# 退出码：0 成功；1 参数或环境错误；2 Orca 调用失败。
+
+set -uo pipefail
+
+KIT="${AGENT_KIT:-$HOME/.agent-kit}"
+STATE="$KIT/state/orca"
+AK_PROG="orca-worker"
+
+die() { printf 'orca-worker: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
+
+NAME=""
+CURRENT=0
+AGENT_OVERRIDE=""
+MODEL_OVERRIDE=""
+EFFORT_OVERRIDE=""
+TITLE=""
+RESUME=""
+READ=""
+NO_BRIEF=0
+RAW=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --name) [ $# -ge 2 ] || die "--name 需要参数"; NAME="$2"; shift 2 ;;
+    --current) CURRENT=1; shift ;;
+    --agent) [ $# -ge 2 ] || die "--agent 需要参数"; AGENT_OVERRIDE="$2"; shift 2 ;;
+    --model) [ $# -ge 2 ] || die "--model 需要参数"; MODEL_OVERRIDE="$2"; shift 2 ;;
+    --effort) [ $# -ge 2 ] || die "--effort 需要参数"; EFFORT_OVERRIDE="$2"; shift 2 ;;
+    --title) [ $# -ge 2 ] || die "--title 需要参数"; TITLE="$2"; shift 2 ;;
+    --resume) [ $# -ge 2 ] || die "--resume 需要参数"; RESUME="$2"; shift 2 ;;
+    --read) [ $# -ge 2 ] || die "--read 需要参数"; READ="$2"; shift 2 ;;
+    --no-brief) NO_BRIEF=1; shift ;;
+    --raw) RAW=1; shift ;;
+    -h|--help) usage ;;
+    -*) die "未知选项 $1（-h 看用法）" ;;
+    *) break ;;
+  esac
+done
+
+. "$KIT/lib.sh"
+
+ORCA="$(ak_orca_bin)" || die "找不到 orca / orca-ide。
+在 Orca 托管终端里应自动注入 ORCA_CLI_COMMAND；外部终端请确认 Orca 已安装。"
+command -v jq >/dev/null 2>&1 || die "找不到 jq"
+
+# --read 只读不派活，不需要任务文本。
+if [ -n "$READ" ]; then
+  timeout 60 "$ORCA" orchestration worker-read --dispatch "$READ" --json 2>&1
+  exit $?
+fi
+
+if [ -n "$RESUME" ]; then
+  [ $# -eq 1 ] || die "用法：orca-worker --resume <dispatch_id> \"<追加>\""
+  MSG="$1"
+else
+  [ $# -eq 1 ] || die "用法：orca-worker [选项] \"<任务>\""
+  MSG="$1"
+fi
+
+ak_load_models
+
+if [ -n "$RESUME" ]; then
+  # 追加不需要型号和档位，沿用原 worker。
+  mkdir -p "$STATE"
+  slug="$(printf '%s' "$MSG" | tr -cs '[:alnum:]' '-' | cut -c1-40 | sed 's/^-//; s/-$//')"
+  brief="$STATE/$(date +%Y%m%d-%H%M%S)-resume-${slug:-task}.brief.md"
+  if [ "$NO_BRIEF" -eq 1 ]; then
+    body_args=(--body "$MSG")
+  else
+    {
+      printf '%s\n' "$MSG"
+      printf '\n完成后必须发 worker_done 汇报；不要发进度邮件。\n'
+    } >"$brief"
+    body_args=(--body-file "$brief")
+  fi
+  local_out="$(timeout 120 "$ORCA" orchestration send \
+    --to "dispatch:$RESUME" \
+    --subject "${TITLE:-追加任务}" \
+    "${body_args[@]}" \
+    --json 2>&1)"
+  rc=$?
+  if [ "$RAW" -eq 1 ]; then
+    printf '%s\n' "$local_out"
+  else
+    printf '%s\n' "$local_out" | jq . 2>/dev/null || printf '%s\n' "$local_out"
+  fi
+  [ "$rc" -eq 0 ] || die "追加失败（exit $rc）。不要重试或换 ID，先看上面的输出。"
+
+  # 追加会开一个新的 follow-up Dispatch，dispatch id 随之变化。
+  # 不把新 ID 亮出来，用户下次续聊就会拿着过期的 ID。
+  new_dispatch="$(printf '%s' "$local_out" | jq -r '.result.dispatchId // empty' 2>/dev/null)"
+  printf '\n已追加到 worker %s。Orca 会在它回报时唤醒你。\n' "$RESUME"
+  if [ -n "$new_dispatch" ] && [ "$new_dispatch" != "$RESUME" ]; then
+    printf '注意：追加产生了新的 dispatch，后续请用它：%s\n' "$new_dispatch"
+    printf '  追加：orca-worker --resume %s "<追加>"\n' "$new_dispatch"
+    printf '  读取：orca-worker --read %s\n' "$new_dispatch"
+  fi
+  [ "$NO_BRIEF" -eq 0 ] && printf '简报：%s\n' "$brief"
+  exit 0
+fi
+
+# 派新活：准备型号槽位。
+ak_slot AK_WORKER_MODEL AK_WORKER_EFFORT
+AGENT="${AGENT_OVERRIDE:-${AK_ORCA_AGENT:-}}"
+MODEL="${MODEL_OVERRIDE:-$AK_MODEL}"
+EFFORT="${EFFORT_OVERRIDE:-$AK_EFFORT}"
+ak_check_effort "$EFFORT" "--effort"
+[ -n "$AGENT" ] || ak_die "$AK_MODELS 里 AK_ORCA_AGENT 为空。显式写 codex 等 Orca agent id"
+
+ak_orca_ready || die "Orca runtime 不可达（orca status --json 的 app.running / runtime.reachable 未同时为真）。
+先启动 Orca，或改用 codex-worker 走 direct 通道。
+这里故意不自动回退：回退会让 Orca 面板里看不到任务。"
+
+mkdir -p "$STATE"
+slug="$(printf '%s' "$MSG" | tr -cs '[:alnum:]' '-' | cut -c1-40 | sed 's/^-//; s/-$//')"
+[ -n "$slug" ] || slug="task"
+run_id="$(date +%Y%m%d-%H%M%S)-${slug}"
+brief="$STATE/${run_id}.brief.md"
+
+if [ "$NO_BRIEF" -eq 1 ]; then
+  spec_args=(--spec "$MSG")
+else
+  {
+    printf '%s\n' "$MSG"
+    printf '\n完成任务后必须发 worker_done 汇报；不要发进度邮件。\n'
+  } >"$brief"
+  spec_args=(--spec-file "$brief")
+fi
+
+[ -n "$TITLE" ] || TITLE="$(printf '%s' "$MSG" | head -1 | cut -c1-60)"
+[ -n "$TITLE" ] || TITLE="$run_id"
+
+# 写代码默认新建子工作树，由 Orca 纳管；--current 才用当前位置。
+if [ "$CURRENT" -eq 1 ]; then
+  wt_args=(--worktree current)
+else
+  [ -n "$NAME" ] || NAME="$slug"
+  wt_args=(--worktree new-child --name "$NAME")
+fi
+
+out="$(
+  timeout 180 "$ORCA" orchestration worker-start \
+    --environment local \
+    "${spec_args[@]}" \
+    "${wt_args[@]}" \
+    --agent "$AGENT" \
+    --model "$MODEL" \
+    --effort "$EFFORT" \
+    --task-title "$TITLE" \
+    --json 2>&1
+)"
+rc=$?
+printf '## orca-worker %s\n' "$run_id" >>"$STATE/${run_id}.log"
+printf 'agent=%s model=%s effort=%s\n%s\n' "$AGENT" "$MODEL" "$EFFORT" "$out" >>"$STATE/${run_id}.log"
+
+[ "$rc" -eq 0 ] || die "worker-start 失败（exit $rc）。不要重试，先看上面的输出或日志：$STATE/${run_id}.log"
+
+if [ "$RAW" -eq 1 ]; then
+  printf '%s\n' "$out"
+else
+  dispatch="$(printf '%s' "$out" | jq -r '.result.dispatchId // empty' 2>/dev/null)"
+  task="$(printf '%s' "$out" | jq -r '.result.taskId // empty' 2>/dev/null)"
+  ws="$(printf '%s' "$out" | jq -r '.result.workspace // empty' 2>/dev/null)"
+  printf '\n=== 已派给 Orca worker ===\n'
+  printf 'agent ：%s（%s，%s）\n' "$AGENT" "$MODEL" "$EFFORT"
+  printf '任务 ：%s\n' "$TITLE"
+  printf '工作树：%s\n' "${ws:-（见面板）}"
+  printf 'dispatch：%s\n' "${dispatch:-（见输出）}"
+  printf '\nOrca 会在它完成时唤醒你；不要轮询。\n'
+  printf '追加：orca-worker --resume %s "<追加>"\n' "${dispatch:-<dispatch_id>}"
+  printf '读取：orca-worker --read %s\n' "${dispatch:-<dispatch_id>}"
+fi

@@ -7,13 +7,13 @@
 
 你的活只有五件：
 
-1. 建工作树（`worktree-new`）
-2. 拼简报、派活（T3 内 `delegate_task`，终端内 `codex-worker`）
+1. 隔离工作区（Orca 会话内由 `orca-worker` 的 `new-child` 自动建并纳管；外部终端用 `worktree-new`）
+2. 拼简报、派活（Orca 会话内 `orca-worker`，外部终端 `codex-worker`）
 3. 跑测试 / 构建，只看退出码和末尾 30 行
 4. 跑 `codex-review`，提交代码
 5. 给用户写三句话汇报
 
-**你不写项目源码。** 包括几十行的小改、修审查意见、修测试报错 —— 全部回派给 Codex 原线程。
+**你不写项目源码。** 包括几十行的小改、修审查意见、修测试报错 —— 全部回派给 Codex worker。
 唯一例外：维护 `~/.agent-kit/` 本身，以及仓库里的路由标记块。
 订阅层全都不可用时，停下来告诉用户，不要自己顶上。
 
@@ -58,40 +58,40 @@ agy-ask <仓库> "定位实现 X 需要改的文件路径、关键函数签名�
 
 - **前提条件**：接口已经定死（TS 类型 / Python Protocol / OpenAPI Schema），和页面解耦，是成块的模块。
 - **按你在哪，选通道：**
-  - **在 T3 托管线程里**（工具表里有 `delegate_task`）：直接用 `delegate_task`，不要调 `codex-worker`。
-    线程树是原生的，用户在手机上能看到父子关系，跑完会自动唤醒你。
-  - **在外部终端 / SSH 里**（没有 `delegate_task`）：用 `codex-worker <工作树> "<任务>"`。
+  - **在 Orca 托管会话里**（环境变量 `ORCA_CLI_COMMAND` 非空）：用 `orca-worker`。
+    工作树、终端、Diff 面板由 Orca 纳管，跑完 Orca 唤醒你。
+  - **在外部终端 / SSH 里**（没有 `ORCA_CLI_COMMAND`）：用 `codex-worker <工作树> "<任务>"`（direct）。
 - **绝不裸跑 `codex exec`**：它默认完全访问，一次误操作就能改到工作树外面。
 - Codex 只看得到任务和工作树，所以接口、验收标准、要一起改的同类入口**必须全写进任务里**。
 - **测试、构建、装依赖、提交推送由你做** —— 这些是壳命令，不产生代码。
 
-#### 在 T3 里用 delegate_task 的硬规矩
+#### 在 Orca 会话里用 orca-worker 的硬规矩
 
-- **型号不能自己写。** 先跑 `slot worker`，把它输出的 JSON 原样塞进 `target`。
-  `slot` 读 `models.env`，你手写型号会绕开单点真相，`probe` 也会把规则文件里的型号报成硬失败。
-- **要独立工作树就传 `isolation: "worktree"`**，它会从父提交新建 checkout，未提交改动不会带进去。
-  不传默认是 `shared`，跟父线程共用同一个目录 —— 两个子任务同时改会打架。
-- **默认异步，别加 `mode: "wait"`。** 工具自己写着：完成会唤醒本线程，不要等、不要轮询。
-  只有这一步必须要结果才能继续时，才用 `wait`，而且它上限 45 秒。
-- `role` 按活的性质填：实现 `implementation`、调研 `research`、审查 `review`、设计 `design`。
-- 派完就结束本轮，去做别的；完成会唤醒你。**不要**用 `task_status` 轮询。
-- 子任务卡住问问题时，直接用消息回答它，不要重派。
+- **每会话先校准一次协议**：`orca skills get orchestration --full`，以当前版本返回的真实参数为准。
+- **型号不能手写。** `orca-worker` 自己从 `models.env` 取 `AK_WORKER_MODEL` / `AK_WORKER_EFFORT`。
+  需要临时换档用 `--effort`，不要改脚本或规则里的型号。
+- **写代码默认 `new-child`**：`orca-worker` 不加 `--current` 时自动建子工作树交给 Orca 纳管。
+  只有只读、轻量、不需要隔离的任务才加 `--current`。
+- **简报写到仓库外**：脚本自动写到 `~/.agent-kit/state/orca/<run>.brief.md`，不污染 `git status`。
+- **默认异步，禁止轮询。** `orca-worker` 返回后立即结束本轮，等 Orca 用 `worker_done` 唤醒。
+  不要写 `sleep` 循环，不要反复查状态空烧 Token。
+- **不私自合并或删除 Orca 工作树**：worker 完成后你在工作树里跑测试和 `codex-review`；
+  合并分支、`orca worktree rm` 由用户在 Orca 面板确认。
+- 追加任务用 `orca-worker --resume <dispatch_id> "<追加>"`；读输出用 `orca-worker --read <dispatch_id>`。
+  追加可能产生**新的 dispatch ID**，脚本会打出来，后续续聊用新的那个。
+- 子任务卡住问问题时，Orca 会把它转给你；回答它，不要重派。
+- **Orca 行内批注**：用户在 Diff 面板划词发来的批注（通常带文件路径、行号、意见），
+  **你同样不自己改代码**，把批注原文和最小上下文用 `orca-worker --resume` 回派给原 worker 定点修。
+  同一 worker 连修两轮仍不过，停下交用户拍板。
 
 #### 在外部终端用 codex-worker 的规矩
 
-- 通道由 `models.env` 的 `AK_WORKER_BACKEND` 决定，你不要自己指定。默认 `t3`，
-  线程会出现在 T3 面板里，用户在手机上能实时看进度和翻 Diff。
-  配置成 `t3` 但服务不可达时脚本会硬失败 —— 这时**不要**自作主张加 `--direct` 绕过，
-  如实告诉用户「T3 服务没起来」让他处理，否则他在手机上会以为任务丢了。
-- 长任务（xhigh 跑十几分钟）用 `--no-wait`：起了线程立刻拿回 threadId，
-  再按需 `t3 thread show <id>` 轮询。别把整个任务塞进一次 Bash 调用等超时。
-- **Bash 超时杀掉 codex-worker 时，严禁直接重跑。** 被杀掉的只是本地轮询进程，
-  T3 里的 Codex 还在继续改代码。重跑会在同一目录并发派两个 Codex。
-  正确做法：先 `t3 thread show <threadId>` 看它是否还活着。
-  脚本自己也会拦 —— 同一工作树有活跃线程时会直接拒绝并告诉你线程 ID。
-  确实要重开才用 `--force-new`。
-- 只读会诊（`--readonly`）会自动走 direct 的内核只读沙箱，T3 通道没有这个保护。
-  切换时脚本会在 stderr 明确说一句，看到「强制改走 direct」就知道这次不会出现在面板里。
+- 只读会诊（`--readonly`）永远走 `codex-worker`，它用 `codex exec -s read-only` 的内核只读沙箱。
+  Orca 的 worker 没有这个保护 —— 不要拿 `orca-worker` 当只读工具用。
+- 通道由 `models.env` 的 `AK_WORKER_BACKEND` 标明，外部终端默认回落到 direct。
+  配置说 orca 但运行时不可达时脚本会硬失败 —— 不要自作主张静默换通道。
+- **Bash 超时杀掉 codex-worker 时，严禁直接重跑。** 先看同工作树的活跃标记或 `git status`，
+  确认没有残留进程再决定。脚本自己也会拦：同工作树有活跃任务时直接拒绝，除非 `--force-new`。
 
 ### 4. 强模型顾问兜底（Advisor）
 
@@ -104,34 +104,33 @@ agy-ask <仓库> "定位实现 X 需要改的文件路径、关键函数签名�
 简报写清：现状、已试过的方案和结果、报错原文、你的两个候选做法和倾向。用
 `codex-worker --readonly --effort xhigh <目录> "<简报>"`。
 
-### 5. `delegate_task` 的适用范围（仅在 T3 托管线程里）
+### 5. Orca 编排的适用范围
 
-你自己的工具表里有 `mcp__t3-code__delegate_task` 时才能用。它只在 T3 Code 拉起的线程里存在，
-外部终端会话没有。用之前先确认一次，不要凭记忆假定它在。
+触发条件是环境变量 `ORCA_CLI_COMMAND` 非空。用之前确认一次：
 
-**这是攻坚的主通道**（见第 3 节），也用于探索性并行、需要用户实时盯盘或随时插手的事。
-
-参数用法以 `orchestrator_capabilities` 的返回为准，它会告诉你当前环境有哪些 provider、
-每个 provider 的 model 和 option id。常见形态：
-
-```text
-delegate_task(
-  task: "<完整简报：目标 + 能改什么 + 验收标准 + 同类改动>",
-  target: <slot worker 的输出，原样贴>,
-  title: "<面板里能认出的短标题>",
-  role: "implementation",
-  isolation: "worktree"      # 需要独立工作树时；默认 shared 会和父线程抢同一份文件
-)
+```bash
+[ -n "${ORCA_CLI_COMMAND:-}" ] && echo yes || echo no
 ```
+
+**这是攻坚与并行开发的主通道**（见第 3 节）。标准用法：
+
+```bash
+orca-worker --name <短名> "<完整简报：目标 + 能改什么 + 验收标准 + 同类改动>"
+orca-worker --resume <dispatch_id> "<追加>"
+orca-worker --read <dispatch_id>
+```
+
+底层等价于 `orca orchestration worker-start --environment local --spec-file <brief> --worktree new-child --name <n> --agent codex --model <m> --effort <e>`。
+型号与档位由 `orca-worker` 从 `models.env` 注入，不要手写。
 
 **仍然不走它**的两个工序：
 
-- **只读咨询 → `agy-ask`**：T3 里没有内核级只读保护。`runtimeMode` 的窄模式是「要人审批」，
-  不是只读 —— 千万别拿它当只读用。`agy-ask` 的 bwrap 才是真正的只读。
+- **只读咨询 → `agy-ask` / `codex-worker --readonly`**：Orca worker 的 `runtimeMode` 窄模式是
+  「要人审批」，不是只读。`agy-ask` 的 bwrap 和 `codex-exec -s read-only` 才是内核级只读。
 - **合并前审查 → `codex-review`**：需要两轮硬上限、敏感路径自动升档、flock 并发锁、
-  审查状态留痕。这些 `delegate_task` 一个都没有，换成它等于把刹车拆了。
+  审查状态留痕。Orca 编排一个都没有，换成它等于把刹车拆了。
 
-**型号**：只认 `slot <槽位>` 的输出，不手写。
+**型号**：只认 `slot <槽位>` 或 `orca-worker` 的注入，不手写。
 
 ## 交付前硬卡点
 
@@ -150,7 +149,7 @@ delegate_task(
 
 你的每个 Token 都在花钱，上下文越长每轮越贵。三条硬规矩：
 
-- **看改动只用 `git diff --stat`**。具体代码细节交给 `codex-review`，或让用户在 T3 面板里看。
+- **看改动只用 `git diff --stat`**。具体代码细节交给 `codex-review`，或让用户在 Orca Diff 面板里看。
   只有在争议一处具体实现时，才 `sed -n '<行号>,<行号>p' <文件>` 读那一段。
 - **命令输出必须截断**：`pytest -q 2>&1 | tail -n 30`、`npm run build 2>&1 | tail -n 30`。
   失败时把这段尾巴原样贴给 Codex，它会自己深挖；不要把几千行堆栈灌进你的上下文。
@@ -184,17 +183,17 @@ delegate_task(
 
 测试挂了、`codex-review` 报了 BLOCKER、用户指出改动不对 —— **你都不动手改代码**。
 
-把报错摘要原样塞回原来的 Codex 线程，它脑子里还装着刚才的改动：
+把报错摘要原样塞回原来的 Codex worker，它脑子里还装着刚才的改动：
 
 ```bash
+# Orca 会话内
+orca-worker --resume <dispatch_id> "测试失败，输出如下，请修到全绿：<末尾 30 行>"
 # 外部终端
 codex-worker --resume <threadId> <工作树> "测试失败，输出如下，请修到全绿：<末尾 30 行>"
-# T3 里
-t3 thread send <childThreadId> "<同样内容>"
 ```
 
-然后重新跑测试和审查。**同一个线程连续修两轮还不过**，就停下来把问题交给用户，
-不要开新线程重来 —— 新线程没有上下文，只会更贵更慢。
+然后重新跑测试和审查。**同一个 worker 连续修两轮还不过**，就停下来把问题交给用户，
+不要开新 worker 重来 —— 新 worker 没有上下文，只会更贵更慢。
 
 ### 错误结构化
 
@@ -209,7 +208,7 @@ t3 thread send <childThreadId> "<同样内容>"
 
 ## 先问清单
 
-以下动作**必须先在 T3 Code 里请用户批准**，其余直接执行到底：
+以下动作**必须先在当前 Orca 会话里请用户批准**，其余直接执行到底：
 
 - 删除不可逆的数据；
 - 停止线上服务；

@@ -1,42 +1,36 @@
 #!/usr/bin/env bash
-# codex-worker — 把成块的后端 / 算法 / 数据处理 / 硬骨头派给 Codex（GPT）。
+# codex-worker — 在外部终端 / SSH 里把攻坚任务派给 Codex（direct 通道）。
 #
-# 默认走 T3 通道：线程落在 T3 Code 面板里，手机上能实时看进度、翻 Diff、随时接管。
-# 型号和档位仍然来自 models.env，通过 --model / --option reasoningEffort 显式传。
-# 纯无头/SSH 场景用 --direct 走原生 codex exec（无面板）。
+# 和 orca-worker 的分工：
+#   - orca-worker   Orca 会话内用；工作树、终端、Diff 面板由 Orca 纳管。
+#   - codex-worker  外部终端 / SSH 用；直接 `codex exec`，没有面板。
 #
-# 通用规矩：绝不裸跑 `codex exec`。read-only 一律走 direct 的内核沙箱，
-# T3 通道没有内核级只读保护，所以 --readonly 会自动切到 direct。
+# 所有 `--readonly` 会诊无论在哪都走这里：`codex exec -s read-only` 是内核级只读，
+# Orca 的 worker 没有这个保护。
+#
+# 绝不裸跑 `codex exec`：它默认完全访问。这里固定沙箱与档位。
 #
 # 用法：
 #   codex-worker <工作树> "<任务>"
 #   codex-worker --resume <会话ID> <工作树> "<追加>"
-#   codex-worker --no-wait <工作树> "<任务>"      # 起了线程就返回，不等结果
-#   codex-worker --direct <工作树> "<任务>"        # 单次走黑盒
+#   codex-worker --readonly <目录> "<简报>"
 #
 # 选项：
 #   --model <slug>      默认取 models.env 的 AK_WORKER_MODEL
 #   --effort <level>    low|medium|high|xhigh|max|ultra，默认取 AK_WORKER_EFFORT
-#   --resume <id>       续会话；t3 通道下是同一个 threadId 追加
-#   --schema <file>     要求 JSON 输出（仅 direct 通道支持）
-#   --readonly          只读沙箱，用在"评估/调研/审查"这类不该动文件的活（强制 direct）
-#   --t3 / --direct     本次临时指定通道，覆盖 AK_WORKER_BACKEND
-#   --no-wait           起了线程立刻返回 threadId，结果自己用 t3 thread show 取
+#   --resume <id>       续会话（codex exec resume）
+#   --schema <file>     要求 JSON 输出，按这个 schema
+#   --readonly          只读沙箱，用在"评估/调研/审查"这类不该动文件的活
+#   --force-new         同工作树有活跃任务时强制另起（默认拒绝）
 #   --bg                本进程转入后台
-#   --timeout <sec>     t3 通道下是等待上限，默认 480（8 分钟）。
-#                       必须小于调用方 Bash 工具的 10 分钟硬超时，否则进程被 SIGKILL，
-#                       "线程还在跑，别重跑" 这句提示根本来不及输出。
-#                       direct 通道下是 codex exec 的总时长，默认 5400。
 #   --raw               只打印最后一条消息
+#   --timeout <sec>     默认 5400
 #   -h, --help
 #
 # 环境变量：
-#   AGENT_KIT          默认 ~/.agent-kit
-#   AK_T3_BASE_DIR     默认 ~/.t3
-#   T3_PROJECT         默认取工作树路径
-#   AK_T3_POLL_INTERVAL 轮询间隔秒数，默认 3
+#   AGENT_KIT           默认 ~/.agent-kit
 #
-# 退出码：0 成功；1 参数或环境错误；2 调用失败；3 超时；4 T3 线程在等人拍板。
+# 退出码：0 成功；1 参数或环境错误；2 Codex 调用失败；3 超时；4 同工作树已有活跃任务。
 
 set -uo pipefail
 
@@ -48,16 +42,10 @@ SCHEMA=""
 SANDBOX="workspace-write"
 BG=0
 RAW=0
-# 区分两条通道的默认等待时长：t3 必须留出 Bash 超时的余量，direct 没有这个约束。
-TIMEOUT_T3=480
-TIMEOUT_DIRECT=5400
-TIMEOUT=""
+TIMEOUT=5400
 MODEL_OVERRIDE=""
 EFFORT_OVERRIDE=""
-BACKEND_OVERRIDE=""
-NO_WAIT=0
 FORCE_NEW=0
-POLL_INTERVAL="${AK_T3_POLL_INTERVAL:-3}"
 
 die() { printf 'codex-worker: %s\n' "$*" >&2; exit 1; }
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
@@ -69,9 +57,6 @@ while [ $# -gt 0 ]; do
     --resume) [ $# -ge 2 ] || die "--resume 需要参数"; RESUME="$2"; shift 2 ;;
     --schema) [ $# -ge 2 ] || die "--schema 需要参数"; SCHEMA="$2"; shift 2 ;;
     --readonly) SANDBOX="read-only"; shift ;;
-    --t3) BACKEND_OVERRIDE="t3"; shift ;;
-    --direct) BACKEND_OVERRIDE="direct"; shift ;;
-    --no-wait) NO_WAIT=1; shift ;;
     --force-new) FORCE_NEW=1; shift ;;
     --bg) BG=1; shift ;;
     --raw) RAW=1; shift ;;
@@ -82,33 +67,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# ---- 模型槽位：全部来自 models.env ----------------------------------------
-# shellcheck source=/dev/null
 . "$KIT/lib.sh"
 ak_load_models
 ak_slot AK_WORKER_MODEL AK_WORKER_EFFORT
 MODEL="${MODEL_OVERRIDE:-$AK_MODEL}"
 EFFORT="${EFFORT_OVERRIDE:-$AK_EFFORT}"
 ak_check_effort "$EFFORT" "--effort"
-
-# 执行通道：models.env 定默认，命令行可临时覆写。
-# 空值视为配置错误，不猜默认 —— 和档位同样的原则。
-BACKEND="${BACKEND_OVERRIDE:-${AK_WORKER_BACKEND:-}}"
-case "$BACKEND" in
-  t3|direct) ;;
-  "") die "$AK_MODELS 里 AK_WORKER_BACKEND 为空。显式写 t3 或 direct" ;;
-  *) die "AK_WORKER_BACKEND=$BACKEND 不合法（只能是 t3 或 direct）" ;;
-esac
-# 只读场合天然只能走 direct：t3 没有内核级只读保护。
-if [ "$SANDBOX" = "read-only" ] && [ "$BACKEND" = "t3" ]; then
-  BACKEND="direct"
-  printf 'codex-worker: --readonly 强制改走 direct 通道（内核级只读沙箱）。\n' >&2
-  printf '  本次不会出现在 T3 面板里，别以为漏派了。\n' >&2
-fi
-
-# 默认等待时长按通道定。t3 留 2 分钟余量给 Bash 的 10 分钟硬超时：
-# 被 SIGKILL 的话，退出码和提示都没了，主控只会看到"命令超时"，然后很可能重跑。
-[ -n "$TIMEOUT" ] || { [ "$BACKEND" = "t3" ] && TIMEOUT="$TIMEOUT_T3" || TIMEOUT="$TIMEOUT_DIRECT"; }
 case "$TIMEOUT" in ''|*[!0-9]*) die "--timeout 必须是整数秒" ;; esac
 
 [ $# -eq 2 ] || die "用法：codex-worker [选项] <工作树> \"<任务>\""
@@ -117,7 +81,6 @@ TASK="$2"
 
 [ -d "$TREE" ] || die "工作树不存在：$TREE"
 TREE="$(cd "$TREE" && pwd)"
-# 工作树路径的稳定短指纹，用来记"这个树当前有没有活跃线程"。
 TREE_HASH="$(printf '%s' "$TREE" | sha1sum | cut -c1-12)"
 command -v codex >/dev/null 2>&1 || die "找不到 codex。确认 Codex CLI 已登录"
 
@@ -135,6 +98,18 @@ slug="$(printf '%s' "$TASK" | tr -cs '[:alnum:]' '-' | cut -c1-40 | sed 's/^-//;
 run_id="$(date +%Y%m%d-%H%M%S)-${SANDBOX}-${slug}"
 log="$STATE/${run_id}.log"
 session_file="$STATE/${run_id}.session"
+busy_file="$STATE/active-$TREE_HASH.json"
+
+# 同工作树防并发：上一次 codex exec 还活着就不许再派，避免两份改动互相覆盖。
+# 进程退出后锁自然失效，所以这里记 PID 而不是会话 ID。
+if [ "$SANDBOX" = "workspace-write" ] && [ "$FORCE_NEW" -eq 0 ] && [ -f "$busy_file" ]; then
+  busy_pid="$(jq -r '.pid // empty' "$busy_file" 2>/dev/null)"
+  if [ -n "$busy_pid" ] && kill -0 "$busy_pid" 2>/dev/null; then
+    die "这个工作树已经有 Codex 在跑（pid $busy_pid）：$TREE
+  再派一个会在同一目录里并发改代码。等它结束，或确认它已放弃后用 --force-new。"
+  fi
+  rm -f "$busy_file"
+fi
 
 BRIEF="你是执行方，不是决策方。任务、接口契约和验收标准都由主控定，你负责把它做对做全。
 
@@ -158,238 +133,6 @@ $TASK"
 
 BRIEF_FILE="$STATE/${run_id}.brief.md"
 printf '%s\n' "$BRIEF" >"$BRIEF_FILE"
-
-# ---- T3 通道的连通性与 provider 校验 --------------------------------------
-# 配置说走 t3 就必须真的走 t3。探测不到就硬失败 ——
-# 静默退回黑盒 codex exec，用户在手机上会以为任务丢了。
-T3_BASE="${AK_T3_BASE_DIR:-$HOME/.t3}"
-t3_port() { jq -r '.port // empty' "$T3_BASE/userdata/server-runtime.json" 2>/dev/null; }
-t3_alive() {
-  local p; p="$(t3_port)"
-  [ -n "$p" ] || return 1
-  curl -sS -o /dev/null --max-time 3 "http://127.0.0.1:$p" 2>/dev/null && return 0
-  return 1
-}
-# 确保这个目录在 T3 里是一个**独立项目**。
-#
-# 这是本轮实测踩出来的坑：直接把 `<repo>.worktrees/feat-x` 传给 t3 thread start，
-# T3 会把它归到父项目，然后在**主仓**里跑 codex —— 实测文件写进了 /tmp/wtmain
-# 而不是 worktree，隔离形同虚设。注册成独立项目后才真正落在 worktree 里。
-#
-# 注册是幂等的：已有的项目 add 会报 "already"，直接忽略。
-t3_ensure_project() {
-  local dir="$1" name
-  name="$(basename "$dir")"
-  local out
-  out="$(t3 project add "$dir" --title "$name" 2>&1)" || true
-  printf '%s\n' "$out" >>"$log"
-  # 已存在、刚添加成功，都算好；验收标准是这个路径能查到线程列表。
-  if t3 thread list --project "$dir" --json >/dev/null 2>&1; then
-    return 0
-  fi
-  printf 'codex-worker: 无法把 %s 注册为 T3 项目。\n' "$dir" >&2
-  printf '%s\n' "$out" >&2
-  return 1
-}
-
-t3_require() {
-  command -v t3 >/dev/null 2>&1 || die "AK_WORKER_BACKEND=t3 但找不到 t3 命令。
-  装好 T3 Code，或改 models.env 的 AK_WORKER_BACKEND=direct"
-  t3_alive || die "AK_WORKER_BACKEND=t3 但 T3 服务不可达（端口 $(t3_port || echo 未知)）。
-  先启动 T3（t3 serve 或桌面端），或本次用 --direct 临时走黑盒。
-  这里故意不自动回退：回退会让你在手机上以为任务还在跑。"
-  command -v jq >/dev/null 2>&1 || die "找不到 jq"
-}
-
-# ---- T3 通道 --------------------------------------------------------------
-# 与直接跑 codex exec 的区别：线程落在 T3 面板里，手机上能实时看进度和 Diff，
-# 型号/档位仍然来自 models.env（通过 --model 和 --option reasoningEffort 显式传）。
-#
-# 分两段跑，这是避开 Bash 超时的关键：
-#   1) 起线程，不带 --wait，2 秒内拿到 threadId 立刻返回
-#   2) 轮询 t3 thread show 直到 status=completed，再取最后一条 assistant 消息
-# 直接 --wait 会把整个攻坚任务塞进一次调用，xhigh 跑 15 分钟必然撞超时。
-
-# 起线程，成功时把 threadId 写到 $session_file 并 echo 出来。
-t3_start() {
-  local proj="$1" msg="$2"
-  local -a extra=()
-  [ -n "$SCHEMA" ] && extra=(--output-schema "$SCHEMA")
-  local out
-  # 标题用任务首行，否则面板里一长串简报根本认不出是哪个线程。
-  local title
-  title="$(printf '%s' "$TASK" | head -1 | cut -c1-60)"
-  [ -n "$title" ] || title="$run_id"
-  out="$(cd "$TREE" && t3 thread start "$proj" "$msg" \
-      --provider "$AK_T3_PROVIDER" \
-      --model "$MODEL" \
-      --option "reasoningEffort=$EFFORT" \
-      --title "$title" \
-      "${extra[@]}" \
-      --json 2>>"$log.err")" || true
-  local sid
-  sid="$(printf '%s' "$out" | jq -r '.threadId // empty' 2>/dev/null)"
-  [ -n "$sid" ] || return 1
-  printf '%s\n' "$out" >>"$log"
-  printf '%s\n' "$sid" >"$session_file"
-  printf '%s\n' "$sid"
-}
-
-# 续聊：同一个 threadId 追加，映射 codex-worker --resume。
-t3_send() {
-  local sid="$1" msg="$2" out
-  out="$(t3 thread send "$sid" "$msg" --json 2>>"$log.err")" || true
-  printf '%s\n' "$out" >>"$log"
-  printf '%s' "$out" | jq -e '.threadId // empty' >/dev/null 2>&1
-}
-
-# 轮询直到跑完，把最后一条 assistant 消息写到 stdout。
-#
-# 三种收场，一种都不死等：
-#   - 正常终态：completed
-#   - 异常终态：failed / error / cancelled / interrupted
-#   - 阻塞态：  等人拍板（waiting_input / blocked / approval 一类），继续等也没用
-#
-# 轮询用阶梯退避：前 1 分钟 3 秒一次，1-5 分钟 8 秒，5 分钟以上 15 秒。
-# 小任务不会因为间隔太大而空等，长任务也不会把本地请求打爆。
-t3_wait_reply() {
-  local sid="$1" elapsed=0 st interval
-  while :; do
-    local js
-    js="$(t3 thread show "$sid" --json 2>/dev/null)"
-    st="$(printf '%s' "$js" | jq -r '.thread.status // empty' 2>/dev/null)"
-    case "$st" in
-      completed)
-        printf '%s' "$js" | jq -r '[.messages[]? | select(.role=="assistant")] | last | .text // empty'
-        return 0
-        ;;
-      failed|error|cancelled|interrupted|expired)
-        printf 'codex-worker: T3 线程状态 %s。t3 thread show %s 看详情。\n' "$st" "$sid" >&2
-        return 2
-        ;;
-      waiting_input|blocked|waiting_approval|needs_input|paused)
-        printf 'codex-worker: T3 线程 %s 停在 %s，在等人处理。\n' "$sid" "$st" >&2
-        printf '  去 T3 面板或手机回复它，再 t3 thread show %s 取结果。\n' "$sid" >&2
-        printf '  它不是超时，别重派 —— 重派会在同一目录并发改代码。\n' >&2
-        return 4
-        ;;
-    esac
-    if [ "$TIMEOUT" -gt 0 ] && [ "$elapsed" -ge "$TIMEOUT" ]; then
-      printf 'codex-worker: 等满 %ss，T3 线程还在跑。\n' "$TIMEOUT" >&2
-      printf '  线程没丢，也**不要重跑本命令** —— 它还在同一目录里改代码：\n' >&2
-      printf '    t3 thread show %s --json\n' "$sid" >&2
-      printf '  想接着等：t3 thread show %s 轮询；想打断：t3 面板里中止该线程。\n' "$sid" >&2
-      return 3
-    fi
-    if [ "$elapsed" -lt 60 ]; then interval=3
-    elif [ "$elapsed" -lt 300 ]; then interval=8
-    else interval=15
-    fi
-    sleep "$interval"
-    elapsed=$(( elapsed + interval ))
-  done
-}
-
-run_via_t3() {
-  local proj="$1"
-  if [ "$SANDBOX" = "read-only" ]; then
-    die "--readonly 不支持 T3 通道：T3 里没有内核级只读保护，只有 provider 自己的权限模式。
-  只读会诊请用 --direct 走 codex exec 的 -s read-only。"
-  fi
-
-  {
-    printf '## codex-worker(t3) %s\n' "$run_id"
-    printf '## tree=%s project=%s model=%s effort=%s provider=%s resume=%s\n\n' \
-      "$TREE" "$proj" "$MODEL" "$EFFORT" "$AK_T3_PROVIDER" "${RESUME:-none}"
-    printf '## task\n%s\n\n## reply\n' "$TASK"
-  } >"$log"
-
-  # 防重复派发：同一工作树上一次起的线程如果还活着，直接拒绝。
-  # 这是给"Bash 超时被杀 → 主控重跑"这个场景兜底的。
-  # 光在提示里写「别重跑」不够，机械拦一道才可靠。
-  local busy_file busy_sid busy_st
-  busy_file="$STATE/active-$TREE_HASH.json"
-  if [ -f "$busy_file" ] && [ "$RESUME" = "" ] && [ "$FORCE_NEW" -eq 0 ]; then
-    busy_sid="$(jq -r '.threadId // empty' "$busy_file" 2>/dev/null)"
-    if [ -n "$busy_sid" ]; then
-      busy_st="$(t3 thread show "$busy_sid" --json 2>/dev/null | jq -r '.thread.status // empty' 2>/dev/null)"
-      case "$busy_st" in
-        completed|failed|error|cancelled|interrupted|expired)
-          rm -f "$busy_file"   # 已经结束了，清掉标记继续
-          ;;
-        *)
-          die "这个工作树已经有 Codex 线程在跑了：$busy_sid（状态 ${busy_st:-未知}）
-  再派一个会在同一目录里并发改代码。选一条：
-    - 等它：t3 thread show $busy_sid --json
-    - 取结果：t3 thread show $busy_sid --json 看最后一条 assistant 消息
-    - 续聊：codex-worker --resume $busy_sid <工作树> \"<追加>\"
-  确认那个线程已经彻底废了，用 --force-new 重新派。"
-          ;;
-      esac
-    fi
-  fi
-
-  local sid
-  if [ -n "$RESUME" ]; then
-    t3_send "$RESUME" "$(cat "$BRIEF_FILE")" || {
-      printf 'codex-worker: 续聊失败，线程 %s。日志 %s\n' "$RESUME" "$log" >&2
-      return 2
-    }
-    sid="$RESUME"
-  else
-    # 必须先注册成独立项目，否则 T3 会归到父项目、在主仓里跑。
-    t3_ensure_project "$proj" || return 1
-    sid="$(t3_start "$proj" "$(cat "$BRIEF_FILE")")" || {
-      printf 'codex-worker: T3 起线程失败。日志 %s\n' "$log" >&2
-      tail -c 1500 "$log.err" 2>/dev/null >&2
-      return 2
-    }
-  fi
-
-  # 线程已经起来了：**立刻**把 ID 打到 stderr 并落盘。
-  # 这一行必须在等待循环之前 —— 如果调用方（Claude Code 的 Bash）在 10 分钟处
-  # 把本进程杀掉，stdout 里的最终结果会丢，但 stderr 的这一行已经出去了，
-  # 主控仍然知道线程 ID，不会误以为没派出去而重跑。
-  printf 'codex-worker: T3 线程已启动 %s（%s %s，工作树 %s）\n' \
-    "$sid" "$MODEL" "$EFFORT" "$TREE" >&2
-  printf 'T3_THREAD=%s\n' "$sid" >>"$log"
-  jq -nc --arg sid "$sid" --arg tree "$TREE" --arg ts "$(date -Is)" \
-    '{threadId:$sid, tree:$tree, startedAt:$ts}' >"$busy_file"
-
-  if [ "$NO_WAIT" -eq 1 ]; then
-    printf '已在 T3 起线程：%s\n' "$sid"
-    printf '  面板/手机端可见。取结果：t3 thread show %s --json\n' "$sid"
-    printf '  续聊：codex-worker --resume %s <工作树> "<追加>"\n' "$sid"
-    printf 'LOG=%s\nSESSION=%s\n' "$log" "$sid"
-    return 0
-  fi
-
-  local final rc_wait
-  final="$(t3_wait_reply "$sid")"; rc_wait=$?
-  # 线程已经到终态（完成或失败）才清 busy 标记；
-  # 超时（3）或等人拍板（4）时线程还活着，标记必须留着拦住重派。
-  case "$rc_wait" in
-    0|2) rm -f "$busy_file" ;;
-  esac
-  [ "$rc_wait" -eq 0 ] || return "$rc_wait"
-  if [ -z "$final" ]; then
-    printf '\n## 空回复\n' >>"$log"
-    printf 'codex-worker: T3 线程跑完但没有 assistant 消息。t3 thread show %s\n' "$sid" >&2
-    return 2
-  fi
-  printf '\n%s\n' "$final" >>"$log"
-
-  if [ "$RAW" -eq 1 ]; then
-    printf '%s\n' "$final"
-  else
-    printf '\n=== Codex（%s %s，经 T3）===\n%s\n=== 交回后由你读 diff、自己跑测试 ===\nGIT=%s\nLOG=%s\nSESSION=%s\nTHREAD=%s\n' \
-      "$MODEL" "$EFFORT" "$final" "$TREE" "$log" "$sid" "$sid"
-    git -C "$TREE" status --short 2>&1 | sed 's/^/  /'
-  fi
-  return 0
-}
-
-
 
 run_once() {
   local -a cmd
@@ -422,10 +165,15 @@ run_once() {
     printf '## task\n%s\n\n## events\n' "$TASK"
   } >"$log"
 
+  if [ "$SANDBOX" = "workspace-write" ]; then
+    jq -nc --arg pid "$$" --arg tree "$TREE" --arg ts "$(date -Is)" \
+      '{pid:($pid|tonumber), tree:$tree, startedAt:$ts}' >"$busy_file"
+    trap 'rm -f "$busy_file"' EXIT
+  fi
+
   ( cd "$TREE" && timeout --signal=TERM "$TIMEOUT" "${cmd[@]}" </dev/null ) >"$log.jsonl" 2>"$log.err"
   local rc=$?
 
-  # 会话 ID：便于 --resume 追加。
   local sid
   sid="$(grep -o '"thread_id":"[^"]*"' "$log.jsonl" 2>/dev/null | head -1 | cut -d'"' -f4)"
   [ -n "$sid" ] && printf '%s\n' "$sid" >"$session_file"
@@ -438,7 +186,6 @@ run_once() {
 
   local last final
   last="$(cat "$log.last" 2>/dev/null)"
-  # 没有 -o 结果时，从事件流里取最后一条 agent_message。
   final="$last"
   if [ -z "$final" ]; then
     final="$(jq -r 'select(.type=="item.completed") | .item | select(.type=="agent_message") | .text' "$log.jsonl" 2>/dev/null | tail -1)"
@@ -473,12 +220,6 @@ if [ "$BG" -eq 1 ]; then
   ( run_once >/dev/null 2>&1 ) &
   printf '已后台派给 Codex（%s %s，%s）。日志：%s\n' "$MODEL" "$EFFORT" "$SANDBOX" "$log"
   exit 0
-fi
-
-if [ "$BACKEND" = "t3" ]; then
-  t3_require
-  run_via_t3 "${T3_PROJECT:-$TREE}"
-  exit $?
 fi
 
 run_once

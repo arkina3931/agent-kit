@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# slot — 把 models.env 里的一个槽位翻译成 delegate_task 能直接吃的 target JSON。
+# slot — 把 models.env 里的一个槽位翻译成 Orca worker 的 agent/model/effort。
 #
-# 存在的理由：主控在 T3 线程里要调 delegate_task，但型号必须来自 models.env。
+# 存在的理由：主控要派活，但型号必须来自 models.env，不能手写。
 # 让它自己去读文件、拼 JSON，等于把「单点真相」变成「靠自觉」。
-# 这里读一次、吐一段 JSON，主控原样塞进 target 即可。
+# 这里读一次、吐一段 JSON，主控照着传给 worker-start 或 codex-worker。
 #
 # 用法：
 #   slot <槽位>          输出 target JSON
@@ -64,20 +64,17 @@ case "$FIELD" in
   effort) printf '%s\n' "$EFFORT"; exit 0 ;;
 esac
 
-# provider 按槽位归属决定：Codex 槽位用 AK_T3_PROVIDER，Gemini 槽位固定 antigravity。
-# 型号 id 的形态两家不同：
-#   Codex      —— 型号 + options.reasoningEffort
-#   Antigravity—— 基础名 + options.thought_level（档位不拼进 id）
+# 输出 Orca 的 worker 目标：agent + model + effort。
+# Orca 的 worker-start 原生支持 --agent / --model / --effort，不需要再拼 provider options。
+# agent id 取自 models.env；Codex 槽位用 AK_ORCA_AGENT，Gemini 槽位用 AK_ORCA_GEMINI_AGENT。
 case "$SLOT" in
   gemini-*)
-    PROVIDER="${AK_T3_GEMINI_PROVIDER:-antigravity}"
-    jq -nc --arg p "$PROVIDER" --arg m "$MODEL" --arg e "$EFFORT" \
-      '{providerInstanceId:$p, model:$m, options:{thought_level:$e}}'
+    AGENT="${AK_ORCA_GEMINI_AGENT:-antigravity}"
     ;;
   *)
-    PROVIDER="${AK_T3_PROVIDER:-codex}"
-    [ -n "$PROVIDER" ] || die "$AK_MODELS 里 AK_T3_PROVIDER 为空"
-    jq -nc --arg p "$PROVIDER" --arg m "$MODEL" --arg e "$EFFORT" \
-      '{providerInstanceId:$p, model:$m, options:{reasoningEffort:$e}}'
+    AGENT="${AK_ORCA_AGENT:-codex}"
     ;;
 esac
+[ -n "$AGENT" ] || die "$AK_MODELS 里对应槽位的 Orca agent id 为空"
+jq -nc --arg a "$AGENT" --arg m "$MODEL" --arg e "$EFFORT" \
+  '{agent:$a, model:$m, effort:$e}'

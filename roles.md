@@ -4,9 +4,9 @@
 
 | 引擎 | 计费 | 接入方式 | 强项 | 短板 |
 | --- | --- | --- | --- | --- |
-| Claude Code（底层 DeepSeek API） | **按 Token 计费** | `claude` / T3 Code 的 Claude 线程 | 意图理解、调度编排、汇报可读性、壳命令操作 | 复杂架构判断、前端视觉审美、UX 文案；读大文件烧钱 |
-| Gemini Pro（Google Antigravity） | 包月订阅 | `agy` / `agy-ask` / T3 Code 的 Antigravity 线程 | 方案发散、创意、界面文案、审美、仓库侦察 | 粗心，幻觉最多，Harness 一般，会自信地编 |
-| ChatGPT Pro（Codex） | 包月订阅 | `codex` / `codex-worker` / `codex-review` / T3 Code 的 Codex 线程 | 严谨、全量编码、疑难排错、代码审查、浏览器操作 | 汇报难读、审美差 |
+| Claude Code（底层 DeepSeek API） | **按 Token 计费** | `claude` / Orca 会话里的 Claude 线程 | 意图理解、调度编排、汇报可读性、壳命令操作 | 复杂架构判断、前端视觉审美、UX 文案；读大文件烧钱 |
+| Gemini Pro（Google Antigravity） | 包月订阅 | `agy` / `agy-ask` / Orca 的 antigravity worker | 方案发散、创意、界面文案、审美、仓库侦察 | 粗心，幻觉最多，Harness 一般，会自信地编 |
+| ChatGPT Pro（Codex） | 包月订阅 | `codex` / `orca-worker` / `codex-worker` / `codex-review` | 严谨、全量编码、疑难排错、代码审查、浏览器操作 | 汇报难读、审美差 |
 
 ## 计费结构决定分工
 
@@ -29,12 +29,13 @@
 
 | 通道 | 作用 | 硬约束 | 型号来源 |
 | --- | --- | --- | --- |
-| `delegate_task`（T3 线程内） | 攻坚实现、探索性并行 | T3 原生父子线程与 worktree 隔离 | `slot <槽位>` 的 JSON |
-| `codex-worker`（外部终端） | 让 Codex 在指定工作树里干活 | 固定 `workspace-write` 沙箱，不裸跑 `codex exec` | `AK_WORKER_*` |
-| `agy-ask` | 让 Gemini 出方案 / 改文案 / 挑刺 | bwrap 只读挂载，仓库写不进去；只读命令白名单 | `AK_GEMINI_{PLAN,COPY,RISK}_*` |
+| `orca-worker`（Orca 会话内） | 攻坚实现、并行开发 | Orca 纳管工作树/终端/Diff；`worker_done` 回报；不轮询 | `AK_WORKER_*` + `AK_ORCA_AGENT` |
+| `codex-worker`（外部终端） | 同上的无面板版本 | 固定 `workspace-write` 沙箱，不裸跑 `codex exec` | `AK_WORKER_*` |
+| `agy-ask` | 侦察、方案、文案、挑刺 | bwrap 只读挂载，仓库写不进去；只读命令白名单 | `AK_GEMINI_{PLAN,COPY,RISK}_*` |
 | `codex-review` | 合并前的分级审查 | `read-only` 沙箱；BLOCKER/NIT 两级；最多两轮；敏感路径升档 | `AK_REVIEW_*` |
 
-`agy-ask` 和 `codex-review` 不迁进 T3：前者要内核级只读，后者要两轮上限和并发锁，`delegate_task` 都没有。
+`agy-ask` 和 `codex-review` 不迁进 Orca 编排：前者要内核级只读，后者要两轮上限和并发锁，
+Orca worker 都没有。只读会诊固定走 `codex-worker --readonly`。
 
 ## 型号不写在这里
 

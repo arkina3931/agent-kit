@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # worktree-new — 为一次派活单开一个 git 工作树，避免和主线程抢同一份文件。
 #
-# T3 Code 里开 Codex 线程时它会自己建工作树；脚本派活的场合用这个。
+# Orca 会话里不要手动建：worker-start 的 new-child 会由 Orca 建并纳管。
+# 这个脚本只给外部终端 / SSH 用。
 # 建在工作树的同级目录 <repo>.worktrees/<名字>，和主仓分开，主仓状态不受影响。
 #
 # 用法：
@@ -56,17 +57,9 @@ if [ -n "$REMOVE" ]; then
   [ -n "$dirty" ] && { printf '%s\n' "$dirty" >&2; die "$target 还有未提交改动，先处理掉再删"; }
   git -C "$ROOT" worktree remove "$target" || die "git worktree remove 失败"
 
-  # 顺手把 T3 里对应的项目和线程清掉。
-  # codex-worker 会把工作树注册成独立 T3 项目（否则 T3 归到父项目、在主仓里跑）。
-  # 不清理的话，每删一个工作树就在手机面板里留一个幽灵项目。
-  if command -v t3 >/dev/null 2>&1; then
-    if t3 project remove --force "$target" >/dev/null 2>&1; then
-      printf '已删除 T3 项目（含其线程）\n'
-    fi
-    # 清掉 codex-worker 留下的活跃标记，避免下次同名工作树被误拦。
-    hash="$(printf '%s' "$target" | sha1sum | cut -c1-12)"
-    rm -f "$HOME/.agent-kit/state/codex/active-$hash.json" 2>/dev/null
-  fi
+  # 清掉 codex-worker 留下的活跃标记，避免下次同名工作树被误拦。
+  hash="$(printf '%s' "$target" | sha1sum | cut -c1-12)"
+  rm -f "$HOME/.agent-kit/state/codex/active-$hash.json" 2>/dev/null
 
   printf '已删除 %s\n' "$target"
   exit 0
@@ -74,6 +67,14 @@ fi
 
 [ -n "$NAME" ] || die "用法：worktree-new [选项] [<仓库>] <名字>"
 case "$NAME" in */*|.*) die "名字不能带斜杠或点开头：$NAME" ;; esac
+
+# Orca 会话里不要裸建工作树：由 worker-start --worktree new-child 交给 Orca 建，
+# 它才会被侧边栏、Diff 面板和 Setup Hook 纳管。
+if [ -n "${ORCA_CLI_COMMAND:-}" ]; then
+  die "你在 Orca 会话里，不要手动建工作树。
+  用：orca-worker \"<任务>\"         # 默认 new-child，Orca 自动建并纳管
+  或：orca worktree create --name $NAME --json"
+fi
 
 target="$WT_BASE/$NAME"
 [ -e "$target" ] && die "已存在：$target（用 --list 看，或换个名字）"

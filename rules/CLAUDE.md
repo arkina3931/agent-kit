@@ -276,6 +276,8 @@ codex-worker --resume <threadId> <工作树> "<同样内容>"
   异常的多余 try/catch、只为了绕过类型的 `any`、以及和周围风格不一致的地方。
 - Worktree 清理：`~/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/poteto-mode/scripts/worktree-audit.sh` 只读审计，
   删除永远是人工确认的一步。
-- 本文件经 `~/.claude/CLAUDE.md` 软链生效。同目录还有 Codex 的 `CODEX.md` 和 Gemini 的 `GEMINI.md`，
+- 本文件按**仓库**生效：`project-init` 把它写进目标仓库的 `CLAUDE.md` 标记块，
+  子工作树经 `.worktreeinclude` 继承。全局 `~/.claude/` 下没有本套件的东西，
+  Orca 里没绑定目录的 Bot 不会加载它。同目录还有 Codex 的 `CODEX.md` 和 Gemini 的 `GEMINI.md`，
   各自完整、按各自模型的习惯写；共有规则的意思变了三份一起改，只针对一个模型的只写在它那份。
 - 规则只写做什么、不做什么，不写出过的事、日期和原因；背景要留就写进记忆。

@@ -87,4 +87,28 @@ else
   git -C "$ROOT" worktree add -b "$NAME" "$target" >&2 || die "建工作树失败"
 fi
 
+# 未跟踪的规则文件不会随 git worktree add 带过来，这里手动补一份。
+# 两个隐私点：
+#   - 源文件是软链时不拷：cp 会跟随软链，把原本只有本人能进目录里的规则摊成副本。
+#   - 新建的副本只给本人读写：原仓库可能是 0700，规则在里面的"私有"是靠父目录挡的；
+#     拷到新工作树后如果按 umask 建成 0644，别人就能绕过父目录直接读这份副本。
+for rel in AGENTS.md GEMINI.md CLAUDE.md; do
+  if [ -L "$ROOT/$rel" ]; then
+    printf 'worktree-new: %s 是软链，未复制到新工作树（避免把私有规则展开成副本）\n' "$ROOT/$rel" >&2
+  # -e 对悬空软链返回假，但它确实是目标分支跟踪的文件，不能覆盖（-L 也查一次）。
+  elif [ -f "$ROOT/$rel" ] && [ ! -e "$target/$rel" ] && [ ! -L "$target/$rel" ]; then
+    # 先在同一目录用 mktemp 建 0600 的临时文件再改名：共享目录若带默认 ACL，
+    # umask 077 不起作用，cp 直接写目标会按 ACL 建成组可读。mktemp 建的是 0600。
+    if dst_tmp="$(mktemp "$target/$rel.XXXXXX")"; then
+      if cp -- "$ROOT/$rel" "$dst_tmp" && chmod 600 "$dst_tmp" 2>/dev/null; then
+        mv -- "$dst_tmp" "$target/$rel" || { rm -f "$dst_tmp"; printf 'worktree-new: 放置 %s 失败\n' "$rel" >&2; }
+      else
+        rm -f "$dst_tmp"; printf 'worktree-new: 复制 %s 失败\n' "$rel" >&2
+      fi
+    else
+      printf 'worktree-new: 建不了临时文件（%s）\n' "$rel" >&2
+    fi
+  fi
+done
+
 printf '%s\n' "$target"

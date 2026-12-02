@@ -1,8 +1,9 @@
-<!-- orchestration-kit:start version=0.6.0-skills pstack=present -->
+<!-- agent-kit:start version=0.6.0-skills pstack=present -->
 ## Model routing
 
 主线程的模型是**总控**：拆需求、做决定、验收、给用户汇报。其余派出去。
-详细规则见 `~/.agent-kit/rules/`：主控 CLAUDE.md、Codex CODEX.md、Gemini GEMINI.md。
+详细规则在本仓库的 `AGENTS.md` / `GEMINI.md` / `CLAUDE.md` 标记块里；源文件在
+`~/.agent-kit/rules/`，由 `project-init` 注入。
 
 **本文件不写型号，也不写思考强度。** 所有型号和档位都在 `~/.agent-kit/models.env`，
 那是唯一真相来源；换代时只改那一个文件。下面只写能力槽位。
@@ -120,4 +121,4 @@ poteto-mode SKILL.md: <pstack根>/skills/poteto-mode/SKILL.md
 目标：<goal>
 任务：<能改什么、什么算做完>
 ```
-<!-- orchestration-kit:end -->
+<!-- agent-kit:end -->

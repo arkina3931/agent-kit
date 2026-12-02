@@ -26,13 +26,13 @@
 │   ├── codex-worker      外部终端派活（codex exec，内核沙箱）
 │   ├── codex-review      合并前分级审查，最多两轮
 │   ├── worktree-new      外部终端单开工作树（Orca 会话内拒绝，交给 Orca）
-│   ├── project-init      把路由块写进某个仓库（AGENTS.md + CLAUDE.md 指针）
+│   ├── project-init      按仓库注入四份规则（AGENTS.md / CODEX.md / GEMINI.md / CLAUDE.md）
 │   ├── slot              把 models.env 的槽位翻译成 agent/model/effort JSON
 │   └── probe             开工前探测：Orca 状态、槽位、脚本是否齐全
-├── rules/
-│   ├── CLAUDE.md         → ~/.claude/CLAUDE.md（主控 + 路由表）
-│   ├── CODEX.md          → ~/.codex/AGENTS.md（执行与审查纪律）
-│   └── GEMINI.md         → ~/.gemini/GEMINI.md（军师与文案纪律）
+├── rules/                规则源文件，由 project-init 注入到各仓库
+│   ├── CLAUDE.md         主控 + 路由表
+│   ├── CODEX.md          执行与审查纪律
+│   └── GEMINI.md         军师、文案与前端实现纪律
 ├── skills/
 │   └── contract-handoff/ 前后端并行前的契约冻结模板（三端各一份软链）
 ├── schemas/review.json   审查输出的 JSON schema
@@ -40,7 +40,9 @@
 └── state/                每次调用的完整日志
 ```
 
-规则文件用软链生效，共有的意思变了三份一起改，只针对一个模型的只写在它那份。
+**规则按仓库生效，不碰全局。** `~/.claude/`、`~/.codex/`、`~/.gemini/` 里没有本套件的软链，
+所以 Orca 里那些没绑定目录的 Bot 不会被工程规范接管。只有跑过 `project-init` 的仓库才有规则。
+共有的意思变了三份一起改，只针对一个模型的只写在它那份。
 
 ## 模型配置：一个文件，不写死任何地方
 
@@ -249,36 +251,64 @@ codex-review --effort max          # 临时指定档位
 
 ## 日常怎么用
 
-1. **你在 Orca 里只盯一条主线程**（Claude Code）。它是调度器，**不写代码**。
-2. **派活前先侦察**：不清楚涉及哪些文件时，它先 `agy-ask` 扫仓库拿一份 ≤20 行的文件与接口清单。
-3. **大方案**：它自己写一版，同时后台 `agy-ask` 让 Gemini 独立出一版，
+1. **新仓库先 `project-init`**：不跑这一步，这个仓库里三端都不会加载工程规范。
+2. **你在 Orca 里只盯一条主线程**（Claude Code）。它是调度器，**不写代码**。
+3. **派活前先侦察**：不清楚涉及哪些文件时，它先 `agy-ask` 扫仓库拿一份 ≤20 行的文件与接口清单。
+4. **大方案**：它自己写一版，同时后台 `agy-ask` 让 Gemini 独立出一版，
    然后核实 Gemini 的「推测项」，合成【共识 / 采纳 / 分歧】给你拍板。
-4. **前端和文案**：它先出一版，再用 `agy-ask --copy` 请 Gemini 当顾问改。
+5. **前端和文案**：它先出一版，再用 `agy-ask --copy` 请 Gemini 当顾问改。
    视觉规范和文案定了之后，前端页面/组件/样式用 `orca-worker --frontend` 派给 Antigravity。
-5. **代码改动**：前端用 `orca-worker --frontend`，后端用 `orca-worker`（默认 new-child，
+6. **代码改动**：前端用 `orca-worker --frontend`，后端用 `orca-worker`（默认 new-child，
    Orca 自动建树并纳管）；外部终端用 `worktree-new` + `codex-worker`。
    测试、构建、装依赖、提交由主控执行，但输出只留末尾 30 行。
-6. **合并前**：`codex-review`。两轮不过就弹给你。
-7. **测试挂了或审查报 BLOCKER**：回派给原 Codex worker（`orca-worker --resume` / `codex-worker --resume`），主控不自己改。
-8. **被纠正过的错**：让 Codex 当场写成类型检查、Linter 规则或守卫测试，而不是往提示词里再堆一句。
+7. **合并前**：`codex-review`。两轮不过就弹给你。
+8. **测试挂了或审查报 BLOCKER**：回派给原 Codex worker（`orca-worker --resume` / `codex-worker --resume`），主控不自己改。
+9. **被纠正过的错**：让 Codex 当场写成类型检查、Linter 规则或守卫测试，而不是往提示词里再堆一句。
 
 ## 装进某个项目
 
-全局规则对所有仓库生效。某个仓库需要自己的约定时，把路由块写进去：
+规则是**仓库级**的：只有跑过这条命令的仓库才加载工程规范。
 
 ```bash
-project-init <仓库>       # 写 AGENTS.md 和 CLAUDE.md 指针，只动标记块之间的内容
+cd <你的仓库>
+project-init              # 写 AGENTS.md / CODEX.md / GEMINI.md / CLAUDE.md
 project-init --remove     # 卸掉
+project-init --dry-run    # 只看会改什么
 ```
 
-重复运行就地替换，不会叠加；标记外的内容一个字都不动。这和 orchestration-kit 的
-`<!-- orchestration-kit:start -->` 机制一致，所以两边可以共存。
+三个 CLI 各读各的文件名，`project-init` 一次都写好：
 
-### Orca 下的项目配置（可选）
+| 文件 | 谁读 | 内容 |
+|---|---|---|
+| `AGENTS.md` | Codex、Antigravity 都读 | 只有路由块（三端共享） |
+| `CODEX.md` | Codex | `CODEX.md` 全文 |
+| `GEMINI.md` | Antigravity | `GEMINI.md` 全文 |
+| `CLAUDE.md` | Claude Code | `CLAUDE.md` 全文 |
 
-Orca 新建子工作树时不会带上 gitignore 文件。需要每个工作树都有独立副本的本地配置
-（`.env`、本地路径配置）时，在仓库根放一份 `.worktreeinclude`，一行一个字面路径
-（不支持 glob）：
+**为什么不把 `CODEX.md` 塞进 `AGENTS.md`：** 实测 Antigravity 也会读 `AGENTS.md`，
+塞进去等于把 Codex 专属规则交给 Google 模型。所以 `AGENTS.md` 只放三端都该知道的
+路由块，各家纪律各写各的文件。
+
+只动标记块之间的内容，标记外一个字都不动；重复运行就地替换，不会叠加。
+这和 orchestration-kit 的 `<!-- orchestration-kit:start -->` 机制一致，两边可以共存。
+
+**不自动改 `.git/info/exclude`。** 试过三轮才确认这条思路不安全：exclude 是全仓库
+**所有工作树共享**的一份，A 树写进去的 `/GEMINI.md` 会让 B 树同样被忽略，而 B 树里
+有人手写的未跟踪文件一旦被忽略，`git switch` 到跟踪同名文件的分支时 Git 会静默覆盖它，
+Git 里没有可恢复副本。所以脚本写完文件后只把实况打出来，加不加 ignore 由你决定。
+
+**子工作树自动继承。** 未跟踪文件不会随 `git worktree add` 过来，所以 `project-init`
+把这三份文件名写进 `.worktreeinclude`，Orca 的 `new-child` 建树时会照它拷贝；
+外部终端走 `worktree-new`，脚本自己也拷一份。两边都验证过：子工作树里文件在位。
+
+`.worktreeinclude` 本身要不要进版本库也是你定：不忽略它，`git status` 会一直显示它；
+忽略它，又只影响所有工作树共享的那份 exclude。想让新工作树自动继承又不想看见它，
+最省事的是把 `.worktreeinclude` 提交进仓库。
+
+### Orca 下的其他项目配置（可选）
+
+`.worktreeinclude` 也可以放别的每树独立副本的本地配置（`.env`、本地路径配置），
+一行一个字面路径（不支持 glob）。`project-init` 只增删它管的三行，其余行原样保留：
 
 ```text
 .env
@@ -294,19 +324,23 @@ config/local.yaml
 
 ## 安装
 
-`install.sh` 做了这些事：建目录树、软链三份规则和 `contract-handoff` Skill、
-把 `bin/` 加进 PATH、跑一次 `probe`。
-它不改任何已有文件的内容，只加软链和 PATH 行（重复运行是幂等的）。
+`install.sh` 做四件事：建目录树、**清理旧的全局规则软链**、把 `contract-handoff` Skill
+软链到三端、把 `bin/` 加进 PATH，最后跑一次 `probe`。
+它不写全局规则（那是 `project-init` 按仓库干的事），也不改任何已有文件的内容。
 
 ```bash
 bash ~/.agent-kit/install.sh
 ```
+
+从旧版本升级时它会移除指向 `~/.agent-kit/rules/` 的全局软链，之后各仓库要重新跑一次
+`project-init` 才有规则。
 
 新机器从仓库拉一份：
 
 ```bash
 git clone https://github.com/arkina3931/agent-kit.git ~/.agent-kit
 bash ~/.agent-kit/install.sh
+cd <你的代码仓库> && project-init
 ```
 
 `state/` 是本机调用日志，不在版本库里，`install.sh` 会自己建。`models.env` 进仓库的是出厂

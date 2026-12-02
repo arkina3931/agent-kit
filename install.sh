@@ -3,11 +3,13 @@
 #
 # 做四件事：
 #   1. 建目录树，给 bin/ 里的脚本加执行位
-#   2. 三份规则与 contract-handoff Skill 软链到各 CLI 读取的位置
+#   2. 清理旧的全局规则软链，校验三份规则模板在位
+#   2b. 私有 Skill 软链到各 CLI
 #   3. 把 ~/.agent-kit/bin 加进 ~/.bashrc 的 PATH
 #   4. 跑一次 probe
 #
-# 不改任何已有文件的内容；软链已存在且指向正确就跳过；PATH 行已存在就不重复加。
+# 不改任何已有文件的内容；规则不再写全局，改由 project-init 按仓库注入；
+# 软链已存在且指向正确就跳过；PATH 行已存在就不重复加。
 #
 # 用法：bash ~/.agent-kit/install.sh [--dry-run]
 
@@ -39,7 +41,36 @@ else
 fi
 
 say ""
-say "== 2. 规则文件软链 =="
+say "== 2. 全局规则隔离校验（清理旧软链） =="
+# 规则改成仓库级注入后，全局软链会让 Orca 里没绑定目录的 Bot 也背上工程规范。
+# 这里只移除指向本套件 rules/ 的软链，手写的全局配置不动。
+clean_global_link() {
+  local dst="$1"
+  if [ -L "$dst" ]; then
+    case "$(readlink -f "$dst")" in
+      "$(readlink -f "$KIT/rules")/"*)
+        act rm -f "$dst"
+        say "  ok 已移除旧全局软链 $dst（现由 project-init 按仓库注入）"
+        return ;;
+    esac
+  fi
+  say "  ok $dst 未绑定 agent-kit 全局规则"
+}
+clean_global_link "$HOME/.claude/CLAUDE.md"
+clean_global_link "${CODEX_HOME:-$HOME/.codex}/AGENTS.md"
+clean_global_link "$HOME/.gemini/GEMINI.md"
+
+for r in CLAUDE.md CODEX.md GEMINI.md; do
+  if [ -f "$KIT/rules/$r" ]; then
+    say "  ok 规则模板就绪 $KIT/rules/$r"
+  else
+    say "  !! 缺少 $KIT/rules/$r，project-init 会拒绝运行"
+  fi
+done
+
+say ""
+say "== 2b. 私有 Skill 软链 =="
+# Skill 仍走全局软链：它们的元信息只占一行，且与仓库无关。
 link_into() {
   local src="$1" dst="$2"
   [ "$DRY" -eq 1 ] || mkdir -p "$(dirname "$dst")"
@@ -58,12 +89,6 @@ link_into() {
   act ln -s "$src" "$dst"
   say "  ok $dst → $src"
 }
-link_into "$KIT/rules/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
-link_into "$KIT/rules/CODEX.md"  "${CODEX_HOME:-$HOME/.codex}/AGENTS.md"
-link_into "$KIT/rules/GEMINI.md" "$HOME/.gemini/GEMINI.md"
-
-say ""
-say "== 2b. 私有 Skill 软链 =="
 # contract-handoff：前后端并行前冻结接口契约的模板。三端各一份，同一份源文件。
 link_into "$KIT/skills/contract-handoff" "$HOME/.claude/skills/contract-handoff"
 link_into "$KIT/skills/contract-handoff" "$HOME/.gemini/config/skills/contract-handoff"

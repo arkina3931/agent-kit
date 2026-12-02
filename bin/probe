@@ -7,7 +7,7 @@
 # 检查四层：
 #   1. models.env 存在且每个槽位都显式给了型号和档位，档位在合法阶梯里
 #   2. 每个型号确实出现在对应 CLI 的可用模型列表里
-#   3. 引擎、依赖、派活脚本、规则软链、pstack 在位
+#   3. 引擎、依赖、派活脚本、规则模板、pstack 在位
 #   4. --deep 时各发一次极低开销的真实调用
 #
 # 用法：probe [--deep] [--quiet]
@@ -181,8 +181,20 @@ if [ -x "$KIT/bin/slot" ] && [ -n "${orca_bin:-}" ]; then
   fi
 fi
 
+# 规则只在 project-init 过的仓库里生效：源文件必须在位。
+for r in CLAUDE.md CODEX.md GEMINI.md; do
+  if [ -f "$KIT/rules/$r" ]; then pass "rules/$r"; else fail "rules/$r 缺失，project-init 会拒绝运行"; fi
+done
+
+# 残留的全局软链会让 Orca 里没绑定目录的 Bot 也加载工程规范。
 for f in "$HOME/.claude/CLAUDE.md" "$ETC/AGENTS.md" "$HOME/.gemini/GEMINI.md"; do
-  if [ -L "$f" ] || [ -f "$f" ]; then pass "$f"; else warn "$f 不存在"; fi
+  if [ -L "$f" ] && [[ "$(readlink -f "$f")" == "$(readlink -f "$KIT/rules")/"* ]]; then
+    warn "$f 仍全局软链到 agent-kit，会干扰 Orca 无目录 Bot（跑 bash $KIT/install.sh 清理）"
+  elif [ -e "$f" ]; then
+    pass "$f 是自写文件，与 agent-kit 无关"
+  else
+    pass "$f 不存在（规则按仓库注入）"
+  fi
 done
 
 # 规则文件里不该出现具体型号：出现了就是解耦被绕过。

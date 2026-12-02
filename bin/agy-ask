@@ -152,6 +152,16 @@ else
 $TASK"
 fi
 
+# 规则改成仓库级注入后，没跑过 project-init 的目录里 AGY 读不到 GEMINI.md。
+# 只读顾问态仍要守模式 A 的纪律，这里把那份规则补到 prompt 前面。
+if [ ! -f "$DIR/GEMINI.md" ] && [ -f "$KIT/rules/GEMINI.md" ]; then
+  PROMPT="$(cat "$KIT/rules/GEMINI.md")
+
+---
+
+$PROMPT"
+fi
+
 # 只读命令白名单：够它自己查代码和跑只读检查，写操作一个都没有。
 SETTINGS='{"permissions":{"allow":["command(ls*)","command(cat *)","command(head *)","command(tail *)","command(wc *)","command(grep *)","command(rg *)","command(find *)","command(sed -n*)","command(awk *)","command(file *)","command(du *)","command(tree *)","command(git status*)","command(git log*)","command(git diff*)","command(git show*)","command(git grep*)","command(git branch*)","command(git worktree list*)","command(pwd)","command(echo *)","command(date*)","command(node --version)","command(npm ls*)","command(python3 -c *)","command(python3 --version)","command(cargo check*)","command(go vet*)"]}}'
 
@@ -184,7 +194,14 @@ run_once() {
   # 禁用斜杠命令与 Skill 展开：Skill 正文不会被注入，避免它照着
   # 「写文件 / 起浏览器」的流程走。元信息仍在上下文里，不是零成本；
   # bwrap 的内核只读仍是最后一道。前端施工类 Skill 留给 Orca 的 Antigravity worker。
-  local -a cmd=(agy -p "$PROMPT"
+  #
+  # prompt 走受保护的临时文件（--print=@file），不进 argv：
+  # 规则里可能含私有内容，argv 在本机进程列表里对所有人可见（没有 hidepid 时）。
+  local prompt_file
+  prompt_file="$(mktemp "$MINTMP/prompt.XXXXXX")" || { printf 'agy-ask: 建不了临时文件\n' >&2; return 2; }
+  chmod 600 "$prompt_file"
+  printf '%s' "$PROMPT" >"$prompt_file" || { rm -f "$prompt_file"; printf 'agy-ask: 写不了临时文件\n' >&2; return 2; }
+  local -a cmd=(agy "--print=@$prompt_file"
     --add-dir "$DIR"
     --model "$FULL_MODEL"
     --output-format json
@@ -236,7 +253,19 @@ run_once() {
 }
 
 if [ "$BG" -eq 1 ]; then
-  ( run_once >/dev/null 2>&1 ) &
+  # 后台子进程要活过父进程：先把临时目录交给它自己管。
+  # 否则父 shell 退出时 EXIT trap 删掉 MINTMP，子进程写 prompt 文件时目录已没了。
+  bg_mintmp="$MINTMP"
+  bg_prompt_dir_ok=1
+  (
+    # 子进程里重设 trap（父的 trap 不会被继承后执行，但目录仍归父删），
+    # 这里显式让子进程在结束时自己清，并把父的 trap 关掉。
+    trap - EXIT
+    trap 'rm -rf "$bg_mintmp"' EXIT
+    run_once >/dev/null 2>&1
+  ) &
+  # 父进程不再删这个目录，交给后台子进程。
+  trap - EXIT
   printf '已后台派给 Gemini（%s）。日志：%s\n' "$FULL_MODEL" "$log"
   exit 0
 fi

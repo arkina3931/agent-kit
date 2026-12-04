@@ -1,0 +1,449 @@
+#!/usr/bin/env bash
+# project-init — 仓库级注入：把三端规则写进本仓库根目录的四份文件。
+#
+# 为什么按仓库而不是全局：全局软链会让 Orca 里那些没绑定目录的 Bot 也背上工程规范，
+# 说个日常问题都给你三段式汇报。改成仓库级后，只有跑过本脚本的正式工程才加载规范。
+#
+# 各 CLI 读的文件：
+#   AGENTS.md   Codex 与 Antigravity 都读   路由块 + CODEX.md 纪律
+#   GEMINI.md   Antigravity                 GEMINI.md 全文
+#   CLAUDE.md   Claude Code                 CLAUDE.md 全文
+#
+# 写完会把这几份文件是否已进版本库打出来，要不要加 ignore 由人决定
+# （自动写 .git/info/exclude 会让别的分支/工作树的手写同名文件被 git switch 静默覆盖）。
+# 同时把文件名写进 .worktreeinclude，让 Orca 的 new-child 子工作树也带上它们。
+#
+# 用法：
+#   project-init [选项] [<仓库>]
+#
+# 选项：
+#   --remove     删掉标记块，并清掉 .worktreeinclude 里本脚本加的行
+#   --dry-run    只说要改什么，不落盘
+#   -h, --help
+#
+# 退出码：0 成功；1 参数或环境错误。
+
+set -uo pipefail
+
+KIT="${AGENT_KIT:-$HOME/.agent-kit}"
+BLOCK="$KIT/templates/routing-block.md"
+RULE_CLAUDE="$KIT/rules/CLAUDE.md"
+RULE_CODEX="$KIT/rules/CODEX.md"
+RULE_GEMINI="$KIT/rules/GEMINI.md"
+REMOVE=0
+DRY=0
+REPO=""
+
+die() { printf 'project-init: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --remove) REMOVE=1; shift ;;
+    --dry-run) DRY=1; shift ;;
+    -h|--help) usage ;;
+    -*) die "未知选项 $1（-h 看用法）" ;;
+    *) REPO="$1"; shift ;;
+  esac
+done
+
+[ -n "$REPO" ] || REPO="$(pwd)"
+[ -d "$REPO" ] || die "目录不存在：$REPO"
+REPO="$(cd "$REPO" && pwd)"
+git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "$REPO 不是 git 仓库"
+ROOT="$(git -C "$REPO" rev-parse --show-toplevel)"
+GIT_DIR="$(cd "$ROOT" && cd "$(git -C "$ROOT" rev-parse --git-dir)" && pwd)"
+# 规则文件落在仓库根，不进提交，但要让 Orca 的 new-child 把它们拷过去。
+WT_INCLUDE="$ROOT/.worktreeinclude"
+MANAGED="AGENTS.md GEMINI.md CLAUDE.md"
+TMPFILES=()
+
+for f in "$BLOCK" "$RULE_CLAUDE" "$RULE_CODEX" "$RULE_GEMINI"; do
+  [ -f "$f" ] || die "缺少模板或规则文件：$f"
+done
+
+# 软链不能这样改：用普通文件替换软链会把私有规则变成一份所有人可读的副本；
+# 沿软链追加则会写到仓库外面去。两种都直接拒绝。
+for rel in $MANAGED .worktreeinclude; do
+  if [ -L "$ROOT/$rel" ]; then
+    die "$ROOT/$rel 是软链，project-init 不改软链。先换成普通文件或删掉它"
+  fi
+done
+
+# 用本套件专属的标记名。原先复用了 orchestration-kit 的标记，
+# 那会和仓库里本来就有的 orchestration-kit 块撞车 —— 实测会把团队手写的规则整块吃掉。
+START='<!-- agent-kit:start'
+END='<!-- agent-kit:end -->'
+
+# .worktreeinclude 每个工作树各一份，记在自己的 git-dir，避免拿别的树的记录误删这一棵树的。
+# 记录里带上分支：同一个工作树切换分支后，.worktreeinclude 是那个分支的版本，
+# 只有在该分支下做的记录才对得上，不能拿 A 分支的账去删 B 分支的条目。
+BRANCH="$(git -C "$ROOT" symbolic-ref --short -q HEAD 2>/dev/null || echo detached)"
+BRANCH_KEY="$(printf '%s' "$BRANCH" | sha1sum | cut -c1-12)"
+STATE_WT="$GIT_DIR/agent-kit/project-init-worktree-$BRANCH_KEY"
+recorded() { local f="$1" k="$2"; [ -f "$f" ] && grep -qxF "$k" "$f"; }
+record() {
+  local f="$1" k="$2"
+  [ "$DRY" -eq 1 ] && return 0
+  mkdir -p "$(dirname "$f")"
+  recorded "$f" "$k" || printf '%s\n' "$k" >>"$f"
+}
+
+# 追加一行。文件末尾没有换行时先补一个，否则新条目会和最后一行粘成一条。
+append_line() {
+  local file="$1" line="$2"
+  touch "$file"
+  if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then printf '\n' >>"$file"; fi
+  printf '%s\n' "$line" >>"$file"
+}
+
+# ---- 为什么不自动改 .git/info/exclude -------------------------------------
+# 一开始是自动把这些文件加进 exclude 的，试过三轮才发现这条思路本身不安全：
+#   - exclude 是全仓库**所有工作树共享**的一份。A 树写进去的 /GEMINI.md，
+#     会让 B 树同样被忽略；B 树里有人手写的未跟踪 GEMINI.md，一旦
+#     `git switch` 到跟踪同名文件的分支，Git 会静默覆盖它，Git 里没有可恢复副本。
+#   - 忽略模式必须锁在根，否则连 docs/GEMINI.md 这类子目录同名文件都会被
+#     `git clean -fdX` 一起删掉。
+# 仓库里到底哪份文件该进版本库是人的决定，脚本只负责把事实说清楚。
+# 所以 project-init 现在只写文件、写 .worktreeinclude，把 git status 的实况打出来，
+# 由人决定要不要加 ignore、还是干脆把规则文件提交进仓库。
+print_status_hint() {
+  local tracked="" untracked=""
+  local rel
+  for rel in $MANAGED .worktreeinclude; do
+    if git -C "$ROOT" ls-files --error-unmatch "$rel" >/dev/null 2>&1; then
+      tracked="$tracked $rel"
+    else
+      untracked="$untracked $rel"
+    fi
+  done
+  if [ -n "$untracked" ]; then
+    printf '\n这些文件未进版本库，会出现在 git status 里：%s\n' "$untracked"
+    printf '要处理，二选一（脚本不替你做）：\n'
+    printf '  a) 提交进仓库：git add%s\n' "$untracked"
+    printf '  b) 本仓库忽略：逐个执行\n'
+    for rel in $untracked; do
+      printf "     printf '%%s\\\\n' '/%s' >> %s/info/exclude\n" "$rel" "$(git -C "$ROOT" rev-parse --git-common-dir)"
+    done
+    printf '     提醒：info/exclude 是所有工作树共享的。被忽略的未跟踪文件在 git switch\n'
+    printf '     到跟踪同名文件的分支时会被静默覆盖 —— 可能有人手写的文件别用它。\n'
+  fi
+  # 提醒类输出不算失败：这里显式返回 0，避免把 [ -n ... ] 的假值当脚本退出码。
+  if [ -n "$tracked" ]; then printf '\n已跟踪（会随提交走）：%s\n' "$tracked"; fi
+  return 0
+}
+
+# 新建规则文件时该用什么权限：源模板权限与 umask 允许的权限取交集里更严格的那个。
+# 模板是 0600 就别建成 0644；umask 是 077 也别建成 0644。
+strict_mode() {
+  local src="$1" src_mode umask_val
+  src_mode="$(stat -c '%a' "$src" 2>/dev/null || echo 644)"
+  umask_val="$(umask)"
+  # 都按八进制读，再取交集。直接用 0$var 会被当成十进制，0022 会变成 18。
+  printf '%03o\n' $(( 8#${src_mode} & ~(8#${umask_val}) & 8#777 ))
+}
+
+# 两个权限里取更严格的那个（位与）。
+tighter_mode() {
+  printf '%03o\n' $(( 8#$1 & 8#$2 ))
+}
+
+# ACL 在替换文件时会丢：新文件只有基本权限位，组之外的授权（比如只给 ci 账号
+# 读）会消失，而原文件的 group::--- 却会被 chmod 成组可读。所以替换前存一份、
+# 替换后恢复；恢复不了要让人知道，不能静默把权限改错。
+acl_snapshot() {
+  local f="$1" out
+  command -v getfacl >/dev/null 2>&1 || return 0
+  [ -e "$f" ] || return 0
+  out="$(mktemp)"; TMPFILES+=("$out")
+  getfacl -p --absolute-names "$f" >"$out" 2>/dev/null || { rm -f "$out"; return 0; }
+  # 只有基本权限位（user/group/other + mask）不算 ACL，不用存。
+  if ! grep -qE '^(user|group):[^:]+:' "$out" 2>/dev/null; then
+    rm -f "$out"; return 0
+  fi
+  printf '%s\n' "$out"
+}
+
+# 文件的 ACL 里是否有具名条目（也就是真的有 ACL）。
+acl_is_extended() {
+  local f="$1"
+  command -v getfacl >/dev/null 2>&1 || return 1
+  getfacl -p --absolute-names "$f" 2>/dev/null | grep -qE '^(user|group):[^:]+:'
+}
+
+acl_restore() {
+  local snap="$1" f="$2"
+  [ -n "$snap" ] && [ -f "$snap" ] || return 0
+  command -v setfacl >/dev/null 2>&1 || return 0
+  setfacl --set-file="$snap" "$f" 2>/dev/null && return 0
+  printf '  提示：%s 的 ACL 未能原样恢复，请检查权限\n' "${f#"$ROOT"/}" >&2
+}
+
+# 清单内容指纹：行序和内容一起算，用来判断有没有被手工改过。
+wc_list_digest() { sha1sum <"$1" 2>/dev/null | cut -d' ' -f1; }
+
+# .worktreeinclude 只增删本套件管的三行，其余行原样保留。
+# 「文件原本是否存在」按工作树记，避免拿别的树的记录去删这一棵树的文件。
+sync_worktreeinclude() {
+  local action="$1"
+  [ "$DRY" -eq 1 ] && return 0
+  if [ "$action" = "add" ]; then
+    if [ ! -e "$WT_INCLUDE" ]; then record "$STATE_WT" "created:worktreeinclude"; fi
+    touch "$WT_INCLUDE"
+    # 上一次记录和当前清单对不上，说明清单被外部换过（团队版本、git restore…）。
+    # 旧归属作废，否则卸载会按旧账删掉别人写的行。
+    local prev=""
+    if [ -f "$STATE_WT" ]; then
+      prev="$(grep '^digest:' "$STATE_WT" 2>/dev/null | tail -1 | sed 's/^digest://')"
+    fi
+    if [ -n "$prev" ] && [ "$prev" != "$(wc_list_digest "$WT_INCLUDE")" ]; then
+      rm -f "$STATE_WT"
+      [ -e "$WT_INCLUDE" ] && record "$STATE_WT" "created:worktreeinclude" >/dev/null
+    fi
+    local rel
+    for rel in $MANAGED; do
+      grep -qxF "$rel" "$WT_INCLUDE" 2>/dev/null && continue
+      append_line "$WT_INCLUDE" "$rel"
+      record "$STATE_WT" "worktreeinclude:$rel"
+    done
+    # 记下安装后的清单指纹。用户之后手工改过它，卸载就不该再按旧账删东西。
+    record "$STATE_WT" "digest:$(wc_list_digest "$WT_INCLUDE")"
+    return 0
+  fi
+  [ -f "$WT_INCLUDE" ] || return 0
+
+  # 清单被手工改过（指纹对不上）就整个跳过：那些条目现在归用户管，
+  # 按旧的安装记录去删，删掉的可能正是他后加的那行。
+  local want_have=""
+  if [ -f "$STATE_WT" ]; then
+    want_have="$(grep '^digest:' "$STATE_WT" 2>/dev/null | tail -1 | sed 's/^digest://')"
+  fi
+  if [ -n "$want_have" ] && [ "$want_have" != "$(wc_list_digest "$WT_INCLUDE")" ]; then
+    printf '  .worktreeinclude 已被手工改过，保留不动（如需清理请手删本套件加的三行）\n'
+    return 0
+  fi
+  # 保留原文件权限：重定向出来的新文件按 umask 是 0644，
+  # 直接顶上会把 0600 的私有清单变成所有人可读。
+  local wt_mode
+  wt_mode="$(stat -c '%a' "$WT_INCLUDE" 2>/dev/null || true)"
+  # mktemp 独占创建：固定名字 + 重定向会被预先放好的软链引到仓库外。
+  local tmp
+  tmp="$(mktemp "$WT_INCLUDE.agent-kit.XXXXXX")" || die "建不了临时文件（.worktreeinclude）"
+  TMPFILES+=("$tmp")
+  cp -- "$WT_INCLUDE" "$tmp" || { rm -f "$tmp"; die "写不了 $tmp"; }
+  local rel filtered
+  for rel in $MANAGED; do
+    recorded "$STATE_WT" "worktreeinclude:$rel" || continue
+    filtered="$(mktemp "$WT_INCLUDE.agent-kit.XXXXXX")" || die "建不了临时文件"
+    TMPFILES+=("$filtered")
+    grep -vxF "$rel" "$tmp" >"$filtered" 2>/dev/null || : >"$filtered"
+    mv "$filtered" "$tmp"
+  done
+  [ -n "$wt_mode" ] && chmod "$wt_mode" "$tmp" 2>/dev/null
+  if [ -z "$(tr -d '[:space:]' <"$tmp")" ]; then
+    rm -f "$tmp"
+    # 只有这个文件是本次安装创建的（而不是原本就有、被我们清空了），才删整个文件。
+    if recorded "$STATE_WT" "created:worktreeinclude"; then rm -f "$WT_INCLUDE"; fi
+    return 0
+  fi
+  local wt_acl
+  wt_acl="$(acl_snapshot "$WT_INCLUDE")"
+  # 有扩展 ACL 却存不下（缺 getfacl）或恢复不了，就别替换：
+  # 新文件只有基本权限位，属组成员会凭空获得读权，而脚本还会报成功。
+  if acl_is_extended "$WT_INCLUDE" && [ -z "$wt_acl" ]; then
+    die ".worktreeinclude 带扩展 ACL 但拿不到 getfacl，无法安全还原权限，已中止"
+  fi
+  if [ -n "$wt_acl" ] && ! command -v setfacl >/dev/null 2>&1; then
+    die ".worktreeinclude 带扩展 ACL 但找不到 setfacl，无法安全还原权限，已中止"
+  fi
+  # 先在临时文件上把属主/属组/模式/ACL 全部还原并校验，全部成功才替换。
+  # 反过来的话，替换后 chown 失败（B 没有权限改回 A 的所有权）会留下
+  # 一个属组变了的文件，而脚本已经报成功 —— 等于把权限悄悄放宽了。
+  local wt_uid wt_gid
+  wt_uid="$(stat -c '%u' "$WT_INCLUDE" 2>/dev/null || true)"
+  wt_gid="$(stat -c '%g' "$WT_INCLUDE" 2>/dev/null || true)"
+  if [ -n "$wt_uid" ] && [ -n "$wt_gid" ]; then
+    if ! chown "$wt_uid:$wt_gid" "$tmp" 2>/dev/null; then
+      rm -f "$tmp"
+      die "无法把 .worktreeinclude 的属主还原为 $wt_uid:$wt_gid，已中止；原文件未改动"
+    fi
+  fi
+  [ -n "$wt_mode" ] && chmod "$wt_mode" "$tmp" 2>/dev/null
+  acl_restore "$wt_acl" "$tmp"
+  [ -n "$wt_mode" ] && chmod "$wt_mode" "$tmp" 2>/dev/null
+  mv "$tmp" "$WT_INCLUDE"
+}
+
+# ---- 标记块 ---------------------------------------------------------------
+# replace：替换或追加标记块；remove：删掉标记块。
+# 标记块是第一段内容时不留多余空行，避免每跑一次多一个空行。
+apply_block() {
+  local target="$1" source="$2" mode="$3"
+  # 卸载时文件里没有本套件标记就原地不动：替换会改变属主/属组/ACL，
+  # 而那份文件根本不是我们写的。
+  if [ "$mode" = "remove" ] && [ -f "$target" ] && ! grep -qF "$START" "$target" 2>/dev/null; then
+    return 0
+  fi
+  shift 3
+  # 余下参数是这次注入的全部源文件；新建文件时按其中最严格的权限来。
+  local -a srcs=("$@")
+  local rel="${target#"$ROOT"/}"
+  # 独占创建的同目录临时文件，退出时清理。固定名字 + 重定向会被预先放好的
+  # 软链引到仓库外去；mktemp 建出来的是新文件，不跟随软链。
+  local tmp
+  tmp="$(mktemp "$target.agent-kit.XXXXXX")" || die "建不了临时文件（$rel）"
+  TMPFILES+=("$tmp")
+  local acl_snap=""
+  [ -f "$target" ] && acl_snap="$(acl_snapshot "$target")"
+  # 记录原文件的权限：mktemp 建出来是 0600，直接替换会把权限改掉。
+  # 新建的文件不给固定 0644 —— 那会绕过 umask 077 之类的私有设置；
+  # 已有文件则取「原权限」和「注入源权限」里更严格的那个：
+  # 往 0644 的文件里灌 0600 的私有模板，产物必须是 0600，否则等于把私有内容公开。
+  local orig_mode=""
+  local src_limit=""
+  local srcf
+  # 新建的规则文件一律 0600：模板可能放在 0700 的私有目录里，
+  # 摊到工作树里按 0644 建就等于把私有内容公开。要放宽请人手动 chmod。
+  if [ "${#srcs[@]}" -gt 0 ]; then src_limit="600"; fi
+  if [ -f "$target" ]; then
+    local target_mode
+    target_mode="$(stat -c '%a' "$target" 2>/dev/null || true)"
+    if [ -n "$target_mode" ] && [ -n "$src_limit" ]; then
+      orig_mode="$(tighter_mode "$target_mode" "$src_limit")"
+    else
+      orig_mode="${target_mode:-$src_limit}"
+    fi
+  else
+    orig_mode="$src_limit"
+  fi
+
+  local rc=0
+  if [ -f "$target" ]; then
+    # 只认 agent-kit:start/end。旧版写下过 orchestration-kit 标记，但那可能是
+    # 仓库自己的块，这里绝不碰它 —— 宁可留一个旧块，也不能吃掉别人的规则。
+    awk -v start="$START" -v end="$END" -v mode="$mode" -v src="$source" '
+      BEGIN {
+        while ((getline line < src) > 0) block = block line "\n"
+        placed = 0; inside = 0; opened = 0; closed = 0
+      }
+      index($0, start) == 1 {
+        inside = 1; opened++
+        if (mode == "replace" && !placed) { printf "%s", block; placed = 1 }
+        next
+      }
+      inside && index($0, end) == 1 { inside = 0; closed++; next }
+      inside { next }
+      { print }
+      END {
+        # 标记不成对说明文件已被手工改坏：从 start 一直吃到文件末尾，
+        # 这时若照常输出就等于吞掉后面的手写内容。交给调用方报错。
+        if (opened != closed) { exit 3 }
+        # 文件里原本没有标记块：接在末尾，前面空一行。
+        if (mode == "replace" && !placed) {
+          if (NR > 0) print ""
+          printf "%s", block
+        }
+      }
+    ' "$target" >"$tmp"
+    rc=$?
+  else
+    if [ "$mode" = "replace" ]; then cat "$source" >"$tmp"; rc=$?; fi
+  fi
+  # 生成失败（磁盘满、awk 出错）绝不能拿半截文件盖掉原件。
+  if [ "$rc" -eq 3 ]; then
+    rm -f "$tmp"
+    die "$rel 里的 $START / $END 不成对（多半是手工改过），已中止，文件未改动。请先补齐成对的标记"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$tmp"
+    die "生成 $rel 失败（exit $rc），原文件未改动"
+  fi
+
+  if [ "$mode" = "remove" ]; then
+    # 删完只剩空白就整份删除。
+    if [ ! -s "$tmp" ] || [ -z "$(tr -d '[:space:]' <"$tmp")" ]; then
+      if [ "$DRY" -eq 1 ]; then
+        printf '  [dry] 会删除 %s\n' "$rel"
+        rm -f "$tmp"
+      else
+        rm -f "$tmp" "$target"
+        printf '  已删除 %s\n' "$rel"
+      fi
+      return 0
+    fi
+  fi
+
+  if [ "$DRY" -eq 1 ]; then
+    printf '  [dry] 会写 %s（%s 行）\n' "$rel" "$(wc -l <"$tmp" | tr -d ' ')"
+    rm -f "$tmp"
+    return 0
+  fi
+  if [ -n "$orig_mode" ]; then
+    chmod "$orig_mode" "$tmp" || { rm -f "$tmp"; die "设置 $rel 的权限（$orig_mode）失败，已中止"; }
+  fi
+  mv "$tmp" "$target" || { rm -f "$tmp"; die "替换 $rel 失败"; }
+  # 顺序要紧：先恢复旧 ACL，再按 orig_mode 收紧。
+  # 反过来的话，恢复旧 ACL 会把刚收紧的 0600 又放回 0644，
+  # 等于让原本无权读模板的账号读到注入后的私有规则。
+  acl_restore "$acl_snap" "$target"
+  if [ -n "$orig_mode" ]; then chmod "$orig_mode" "$target" 2>/dev/null || true; fi
+  printf '  已写入 %s（权限 %s）\n' "$rel" "${orig_mode:-默认}"
+}
+
+# 把一份规则折进标记块：规则文件自己的标记行去掉，避免块套块。
+wrap_rule() {
+  local out="$1"; shift
+  {
+    printf '<!-- agent-kit:start version=0.6.0-skills -->\n'
+    for src in "$@"; do
+      # 输入里的边界标记全剥掉，两种名字都剥 —— 路由模板自己带着一对
+      # agent-kit 标记，漏剥会让内层 end 提前关掉外层块，重装时规则叠两份。
+      grep -vE '^<!-- (agent-kit|orchestration-kit):(start|end)' "$src" || exit 1
+      printf '\n'
+    done
+    printf '<!-- agent-kit:end -->\n'
+  } >"$out"
+}
+
+printf 'project-init: %s\n' "$ROOT"
+
+# 退出时清掉所有临时文件：apply_block 建的、以及下面生成规则用的。
+cleanup() { [ "${#TMPFILES[@]}" -gt 0 ] && rm -f "${TMPFILES[@]}"; }
+trap cleanup EXIT
+
+# ---- 卸载 -----------------------------------------------------------------
+if [ "$REMOVE" -eq 1 ]; then
+  for rel in $MANAGED; do
+    apply_block "$ROOT/$rel" /dev/null remove
+  done
+  sync_worktreeinclude remove
+  [ "$DRY" -eq 1 ] || rm -f "$STATE_WT"
+  printf '完成。\n'
+  exit 0
+fi
+
+# ---- 写入 -----------------------------------------------------------------
+TMP_AGENTS="$(mktemp)"; TMPFILES+=("$TMP_AGENTS")
+TMP_GEMINI="$(mktemp)"; TMPFILES+=("$TMP_GEMINI")
+TMP_CLAUDE="$(mktemp)"; TMPFILES+=("$TMP_CLAUDE")
+
+# Codex 只读 AGENTS.md（实测不认 CODEX.md），Antigravity 也读同一份，
+# 两者都不认文件内分段标记 —— 文件层面无法分开。rules/CODEX.md 是纯工程纪律、
+# 不含机密，所以两份合进 AGENTS.md，由人手决定要不要放敏感内容进来。
+wrap_rule "$TMP_AGENTS" "$BLOCK" "$RULE_CODEX" || die "生成 AGENTS.md 内容失败"
+wrap_rule "$TMP_GEMINI" "$RULE_GEMINI" || die "生成 GEMINI.md 内容失败"
+wrap_rule "$TMP_CLAUDE" "$RULE_CLAUDE" || die "生成 CLAUDE.md 内容失败"
+
+apply_block "$ROOT/AGENTS.md" "$TMP_AGENTS" replace "$BLOCK" "$RULE_CODEX"
+apply_block "$ROOT/GEMINI.md" "$TMP_GEMINI" replace "$RULE_GEMINI"
+apply_block "$ROOT/CLAUDE.md" "$TMP_CLAUDE" replace "$RULE_CLAUDE"
+sync_worktreeinclude add
+
+if [ "$DRY" -eq 0 ]; then
+  printf '\n标记：'
+  for rel in $MANAGED; do
+    printf '%s=%s ' "$rel" "$(grep -c 'agent-kit:start' "$ROOT/$rel" 2>/dev/null || echo 0)"
+  done
+  printf '\n'
+  print_status_hint
+fi

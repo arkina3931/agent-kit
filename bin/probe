@@ -1,0 +1,353 @@
+#!/usr/bin/env bash
+# probe — 开工前探测：配置槽位是否还指向真实可用的模型。
+#
+# 这是模型换代的预警线。官方下线旧型号、改名、或改默认档位时，
+# 这里第一秒就红字报出来，不会等到派活半途才发现。
+#
+# 检查四层：
+#   1. models.env 存在且每个槽位都显式给了型号和档位，档位在合法阶梯里
+#   2. 每个型号确实出现在对应 CLI 的可用模型列表里
+#   3. 引擎、依赖、派活脚本、规则模板、pstack 在位
+#   4. --deep 时各发一次极低开销的真实调用
+#
+# 用法：probe [--deep] [--quiet]
+# 退出码：0 全通；1 有硬失败（配置错误或型号不存在）。
+
+set -uo pipefail
+
+KIT="${AGENT_KIT:-$HOME/.agent-kit}"
+DEEP=0
+QUIET=0
+for a in "$@"; do
+  case "$a" in
+    --deep) DEEP=1 ;;
+    --quiet) QUIET=1 ;;
+    -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'probe: 未知参数 %s\n' "$a" >&2; exit 1 ;;
+  esac
+done
+
+ETC="${CODEX_HOME:-$HOME/.codex}"
+ok=0; bad=0; warned=0
+pass() { [ "$QUIET" -eq 1 ] || printf '  ok    %s\n' "$1"; ok=$((ok+1)); }
+fail() { printf '  FAIL  %s\n' "$1"; bad=$((bad+1)); }
+warn() { printf '  warn  %s\n' "$1"; warned=$((warned+1)); }
+head2() { [ "$QUIET" -eq 1 ] || printf '\n== %s ==\n' "$1"; }
+
+# ---- 1. 配置槽位 ---------------------------------------------------------
+head2 "模型配置（唯一真相来源）"
+MODELS="${AGENT_KIT_MODELS:-$KIT/models.env}"
+if [ ! -f "$MODELS" ]; then
+  fail "$MODELS 不存在。cp $KIT/models.env.example $MODELS 后按需改"
+  printf '\n无法继续，配置缺失。\n'; exit 1
+fi
+pass "$MODELS"
+
+# shellcheck source=/dev/null
+. "$KIT/lib.sh"
+ak_load_models 2>/dev/null || { fail "models.env 读取失败"; exit 1; }
+
+# 槽位表：名字 | 型号变量 | 档位变量
+SLOTS="worker:AK_WORKER_MODEL:AK_WORKER_EFFORT
+hard:AK_HARD_MODEL:AK_HARD_EFFORT
+frontend:AK_FRONTEND_MODEL:AK_FRONTEND_EFFORT
+review:AK_REVIEW_MODEL:AK_REVIEW_EFFORT
+review-critical:AK_REVIEW_MODEL:AK_REVIEW_CRITICAL_EFFORT
+gemini-plan:AK_GEMINI_PLAN_MODEL:AK_GEMINI_PLAN_EFFORT
+gemini-copy:AK_GEMINI_COPY_MODEL:AK_GEMINI_COPY_EFFORT
+gemini-risk:AK_GEMINI_RISK_MODEL:AK_GEMINI_RISK_EFFORT"
+
+CODEX_SLUGS=""; GEMINI_SLUGS=""
+if command -v codex >/dev/null 2>&1 && [ -f "$ETC/models_cache.json" ]; then
+  CODEX_SLUGS="$(jq -r '.models[].slug' "$ETC/models_cache.json" 2>/dev/null)"
+fi
+if command -v agy >/dev/null 2>&1; then
+  GEMINI_SLUGS="$(agy models 2>/dev/null | awk '{print $1}')"
+fi
+
+while IFS=: read -r name mvar evar; do
+  [ -n "$name" ] || continue
+  eval "m=\${$mvar:-}"; eval "e=\${$evar:-}"
+  if [ -z "$m" ]; then fail "$name: $mvar 为空，必须显式写型号"; continue; fi
+  if [ -z "$e" ]; then fail "$name: $evar 为空，必须显式写思考强度"; continue; fi
+
+  valid=0
+  for lvl in $AK_EFFORT_LEVELS; do [ "$lvl" = "$e" ] && { valid=1; break; }; done
+  if [ "$valid" -eq 0 ]; then
+    fail "$name: 档位 '$e' 不在 $AK_EFFORT_LEVELS 里"
+    continue
+  fi
+
+  case "$name" in
+    frontend|gemini-*)
+      full="$(ak_gemini_id "$m" "$e" 2>/dev/null)"
+      if [ -z "$GEMINI_SLUGS" ]; then
+        warn "$name: 拿不到 agy 模型列表，跳过存在性校验（$full）"
+      elif printf '%s\n' "$GEMINI_SLUGS" | grep -qx "$full"; then
+        pass "$name: $full"
+      else
+        fail "$name: $full 不在 agy 可用模型里。改 models.env 的 $mvar / $evar"
+        printf '%s\n' "$GEMINI_SLUGS" | grep -i "^${m}-" | head -5 | sed 's/^/          可用：/'
+      fi
+      ;;
+    *)
+      if [ -z "$CODEX_SLUGS" ]; then
+        warn "$name: 拿不到 codex 模型列表，跳过存在性校验（$m $e）"
+      elif printf '%s\n' "$CODEX_SLUGS" | grep -qx "$m"; then
+        pass "$name: $m $e"
+      else
+        fail "$name: $m 不在 codex 可用模型里。改 models.env 的 $mvar"
+        printf '%s\n' "$CODEX_SLUGS" | head -6 | sed 's/^/          可用：/'
+      fi
+      ;;
+  esac
+done <<<"$SLOTS"
+
+# 敏感路径正则：空着等于关掉了升档机制，必须报出来。
+if [ -z "${AK_REVIEW_CRITICAL_PATTERN:-}" ]; then
+  fail "AK_REVIEW_CRITICAL_PATTERN 为空，敏感路径自动升档会失效"
+else
+  if printf 'src/billing/pay.ts\nsrc/auth/login.go\n' | grep -Eiq "$AK_REVIEW_CRITICAL_PATTERN"; then
+    pass "敏感路径正则命中自检（billing / auth）"
+  else
+    fail "敏感路径正则匹配不到 billing/auth，升档机制形同虚设"
+  fi
+  if printf 'src/utils/format.ts\nREADME.md\n' | grep -Eiq "$AK_REVIEW_CRITICAL_PATTERN"; then
+    warn "敏感路径正则把普通文件也命中了，会天天升档"
+  else
+    pass "敏感路径正则不误伤普通文件"
+  fi
+fi
+
+# ---- 2. 引擎与依赖 -------------------------------------------------------
+head2 "引擎与依赖"
+for c in codex agy jq bwrap git; do
+  if command -v "$c" >/dev/null 2>&1; then pass "$c"; else
+    case "$c" in
+      bwrap) fail "bwrap 缺失：agy-ask 的只读沙箱装不上" ;;
+      *) fail "$c 未安装" ;;
+    esac
+  fi
+done
+command -v claude >/dev/null 2>&1 && pass "claude" || warn "claude 未安装"
+
+# agy-ask 用这个开关把 Skill 挡在只读顾问态之外；没有它就等于 Skill 会跟着加载。
+if command -v agy >/dev/null 2>&1; then
+  if agy --help 2>&1 | grep -q -- '--disable-slash-commands'; then
+    pass "agy 支持 --disable-slash-commands"
+  else
+    fail "agy 不支持 --disable-slash-commands：agy-ask 可能把 Skill 正文展开进只读顾问态"
+  fi
+fi
+
+# Orca：Linux 安装名是 orca-ide；Orca 托管终端会注入 ORCA_CLI_COMMAND。
+if orca_bin="$(ak_orca_bin 2>/dev/null)"; then
+  pass "orca → $orca_bin"
+else
+  warn "找不到 orca / orca-ide：oraca-worker 不可用，攻坚只能走 codex-worker --direct"
+fi
+
+# ---- 3. 脚本与规则 -------------------------------------------------------
+head2 "派活脚本与规则"
+for s in agy-ask codex-worker orca-worker codex-review worktree-new project-init slot orca-status orca-fanout; do
+  if [ -x "$KIT/bin/$s" ]; then pass "$s"; else fail "$s 缺失或不可执行"; fi
+done
+[ -f "$KIT/schemas/review.json" ] && pass "review schema" || fail "review schema 缺失"
+
+# slot 输出的 agent 必须是 Orca 实际装了的 agent id，否则派活那一刻才报错。
+if [ -x "$KIT/bin/slot" ] && [ -n "${orca_bin:-}" ]; then
+  installed_agents="$(timeout 20 "$orca_bin" agent installed --json 2>/dev/null | jq -r '.result.agents[].id' 2>/dev/null | tr '\n' ' ')"
+  slot_ok=1
+  for s in worker hard frontend review gemini-plan gemini-copy gemini-risk; do
+    j="$("$KIT/bin/slot" "$s" 2>/dev/null)" || { fail "slot $s 执行失败"; slot_ok=0; continue; }
+    if ! printf '%s' "$j" | jq -e '.agent and .model and .effort' >/dev/null 2>&1; then
+      fail "slot $s 输出不是合法 agent/model/effort JSON：$j"; slot_ok=0
+    fi
+  done
+  if [ "$slot_ok" -eq 1 ]; then
+    if [ -z "$installed_agents" ]; then
+      warn "拿不到 orca agent installed，跳过 agent 存在性校验"
+    else
+      missing=""
+      for s in worker hard frontend gemini-plan; do
+        a="$("$KIT/bin/slot" "$s" 2>/dev/null | jq -r '.agent // empty')"
+        case " $installed_agents " in *" $a "*) ;; *) missing="$missing $s:$a" ;; esac
+      done
+      if [ -z "$missing" ]; then
+        pass "slot 的 agent 都在 Orca 里（$installed_agents）"
+      else
+        fail "slot 指向的 agent 不在 Orca 里：$missing（已装：$installed_agents）"
+      fi
+    fi
+  fi
+fi
+
+# 规则只在 project-init 过的仓库里生效：源文件必须在位。
+for r in CLAUDE.md CODEX.md GEMINI.md; do
+  if [ -f "$KIT/rules/$r" ]; then pass "rules/$r"; else fail "rules/$r 缺失，project-init 会拒绝运行"; fi
+done
+
+# 残留的全局软链会让 Orca 里没绑定目录的 Bot 也加载工程规范。
+for f in "$HOME/.claude/CLAUDE.md" "$ETC/AGENTS.md" "$HOME/.gemini/GEMINI.md"; do
+  if [ -L "$f" ] && [[ "$(readlink -f "$f")" == "$(readlink -f "$KIT/rules")/"* ]]; then
+    warn "$f 仍全局软链到 agent-kit，会干扰 Orca 无目录 Bot（跑 bash $KIT/install.sh 清理）"
+  elif [ -e "$f" ]; then
+    pass "$f 是自写文件，与 agent-kit 无关"
+  else
+    pass "$f 不存在（规则按仓库注入）"
+  fi
+done
+
+# 规则文件里不该出现具体型号：出现了就是解耦被绕过。
+leaked="$(grep -rlE 'gpt-[0-9]|gemini-[0-9]|claude-(opus|sonnet|haiku|fable)-[0-9]' \
+  "$KIT/rules" "$KIT/templates" 2>/dev/null || true)"
+if [ -z "$leaked" ]; then
+  pass "规则与模板里没有写死型号"
+else
+  fail "这些文件里写死了型号，模型换代会漏改："
+  printf '%s\n' "$leaked" | sed 's/^/          /'
+fi
+
+if command -v claude >/dev/null 2>&1; then
+  p="$(claude plugin list --json 2>/dev/null | jq -r '.[]? | select(.id|test("^pstack@")) | .installPath' | head -1)"
+  en="$(claude plugin list --json 2>/dev/null | jq -r '.[]? | select(.id|test("^pstack@")) | .enabled' | head -1)"
+  if [ -n "$p" ] && [ -d "$p" ]; then
+    if [ "$en" = "true" ]; then
+      pass "pstack → $p"
+    else
+      warn "pstack 已安装但未启用（$p）：路由块里的 pstack 剧本暂时不生效"
+    fi
+  else
+    warn "pstack 未安装"
+  fi
+fi
+
+# ---- 3b. MCP 可见性 -------------------------------------------------------
+# 只做可见性，不假装能拦。用户级 MCP 清了也拦不住 Codex 内置的远端服务，
+# 所以这里只报数字，不设阈值、不判失败。
+head2 "MCP 数量（仅可见性）"
+mcp_claude="$(jq -r '[.mcpServers // {} | keys[]] | length' "$HOME/.claude.json" 2>/dev/null || echo '?')"
+mcp_codex="$( [ -f "$ETC/config.toml" ] && awk '/^\[mcp_servers\./{n++} END{print n+0}' "$ETC/config.toml" || echo 0)"
+mcp_gemini="$( [ -f "$HOME/.gemini/config/mcp_config.json" ] \
+  && jq -r '[.mcpServers // {} | keys[]] | length' "$HOME/.gemini/config/mcp_config.json" 2>/dev/null \
+  || echo 0)"
+mcp_gemini="${mcp_gemini:-0}"
+printf '  info  claude=%s  codex=%s  gemini=%s\n' "$mcp_claude" "$mcp_codex" "$mcp_gemini"
+[ "$mcp_codex" != "0" ] && warn "codex 有 $mcp_codex 个用户级 MCP：orca-worker / codex-worker 都会继承"
+[ "$mcp_gemini" != "0" ] && warn "gemini 有 $mcp_gemini 个 MCP：agy-ask 的 bwrap 只读沙箱可能让它启动失败"
+
+# ---- 3c. Skill 可见性 -----------------------------------------------------
+# Skill 元信息常驻上下文：主控按 Token 计费，多装一个每轮都在花钱。
+# 更危险的是流程型 Skill 会强制自建分支、抢写代码、自行合并，和 Orca 托管冲突。
+# 只报可见性，不判失败 —— 装什么最终是人拍板。agy-ask 用 --disable-slash-commands
+# 禁止 Skill 展开，但元信息仍会进上下文；这里看的是常驻在各 CLI 里的清单。
+head2 "Skill 可见性（仅可见性）"
+list_skills() {
+  # 跟随软链（Orca 的 orchestration 和本套件的 contract-handoff 都是软链），
+  # 跳过 .system 这类内置目录。
+  [ -d "$1" ] && find -L "$1" -mindepth 1 -maxdepth 1 -type d -name '[!.]*' -printf '%f\n' 2>/dev/null | sort
+  return 0
+}
+count_skills() {
+  if [ -z "$1" ]; then echo 0; else printf '%s\n' "$1" | wc -l | tr -d ' '; fi
+}
+claude_skills="$(list_skills "$HOME/.claude/skills")"
+# AGY 与 Codex 除了各自的 skills 目录，还会加载共享的 ~/.agents/skills；
+# 合并去重，同名只算一次。Claude 只认 ~/.claude/skills（共享项由 Orca 软链过去）。
+gemini_skills="$(
+  {
+    list_skills "$HOME/.gemini/config/skills"
+    list_skills "$HOME/.agents/skills"
+  } | sort -u
+)"
+codex_skills="$(
+  {
+    list_skills "$ETC/skills"
+    list_skills "$HOME/.agents/skills"
+  } | sort -u
+)"
+printf '  info  claude=%s  gemini=%s  codex=%s\n' \
+  "$(count_skills "$claude_skills")" "$(count_skills "$gemini_skills")" "$(count_skills "$codex_skills")"
+
+if [ "$(count_skills "$claude_skills")" -gt 3 ]; then
+  warn "claude 装了 $(count_skills "$claude_skills") 个 Skill：元信息常驻上下文，主控按 Token 计费，建议只留调度类"
+fi
+claude_risky="$(printf '%s\n' "$claude_skills" | grep -Ei 'frontend-design|react|vue|next|tailwind|webapp-testing|playwright|test-driven|using-git-worktrees|finishing-a-development-branch|executing-plans|subagent-driven|using-superpowers' || true)"
+[ -n "$claude_risky" ] && warn "claude 装了编码/Git 类 Skill，会诱导主控自己动手或私建工作树：$(printf '%s ' $claude_risky)"
+codex_risky="$(printf '%s\n' "$codex_skills" | grep -Ei 'using-superpowers|using-git-worktrees|finishing-a-development-branch|subagent-driven|dispatching-parallel|executing-plans' || true)"
+[ -n "$codex_risky" ] && warn "codex 装了流程/Git 类 Skill，会和 Orca 抢工作树或自行合并：$(printf '%s ' $codex_risky)"
+gemini_risky="$(printf '%s\n' "$gemini_skills" | grep -Ei 'using-git-worktrees|finishing-a-development-branch|subagent-driven' || true)"
+[ -n "$gemini_risky" ] && warn "gemini 装了 Git 流程类 Skill，会绕开 Orca 合并：$(printf '%s ' $gemini_risky)"
+
+for pair in "claude:$HOME/.claude/skills" "gemini:$HOME/.gemini/config/skills" "codex:$ETC/skills"; do
+  who="${pair%%:*}"; sdir="${pair#*:}"
+  if [ -f "$sdir/contract-handoff/SKILL.md" ]; then
+    pass "$who 有 contract-handoff"
+  else
+    warn "$who 没有 contract-handoff：前后端并行时契约只能靠口述，容易对不上"
+  fi
+done
+
+# ---- 3d. 攻坚通道 --------------------------------------------------------
+head2 "攻坚通道"
+WORKER_BACKEND="${AK_WORKER_BACKEND:-}"
+case "$WORKER_BACKEND" in
+  orca)
+    pass "AK_WORKER_BACKEND=orca（工作树与 Diff 由 Orca 纳管）"
+    if [ -z "${orca_bin:-}" ]; then
+      fail "AK_WORKER_BACKEND=orca 但找不到 orca / orca-ide"
+    elif ak_orca_ready; then
+      pass "Orca runtime 可达（$orca_bin）"
+      if [ "${ORCA_CLI_COMMAND:-}" = "" ]; then
+        warn "当前不在 Orca 托管终端里（ORCA_CLI_COMMAND 未注入）：oraca-worker 仍可调，但主控拿不到唤醒"
+      else
+        pass "在 Orca 托管终端里（ORCA_CLI_COMMAND 已注入）"
+      fi
+      # orca-worker / orca-fanout / orca-status 依赖下面这些子命令。
+      # 版本升级把它们改名时，在这里就红字报出来，不用等派活半途才炸。
+      for sub in worker-start worker-read worker-list task-create task-list run-create run-use run-current gate-list; do
+        if timeout 20 "$orca_bin" orchestration "$sub" --help >/dev/null 2>&1; then
+          pass "orca orchestration $sub"
+        else
+          fail "orca orchestration $sub 不可用：orca-worker / orca-fanout / orca-status 会失效"
+        fi
+      done
+    else
+      fail "Orca runtime 不可达：orca-worker 会硬失败，不会静默回退"
+    fi
+    ;;
+  direct)
+    warn "AK_WORKER_BACKEND=direct：无面板，Orca 会话里请改用 orca-worker"
+    ;;
+  "")
+    fail "AK_WORKER_BACKEND 为空，脚本会拒绝启动"
+    ;;
+  *)
+    fail "AK_WORKER_BACKEND=$WORKER_BACKEND 不合法（只能 orca 或 direct）"
+    ;;
+esac
+
+# ---- 4. 真实调用 ---------------------------------------------------------
+if [ "$DEEP" -eq 1 ]; then
+  head2 "真实调用（花钱，慎用）"
+  d="$(mktemp -d)"; git -C "$d" init -q 2>/dev/null; printf 'x=1\n' >"$d/a.py"
+  if "$KIT/bin/agy-ask" --raw --timeout 240 "$d" "只回答两个字：收到。" 2>/dev/null | grep -q '收到'; then
+    pass "agy-ask"
+  else
+    fail "agy-ask 没按预期回复（看 $KIT/state/agy 最新日志）"
+  fi
+  if "$KIT/bin/codex-worker" --readonly --effort low --timeout 300 "$d" "只回答两个字：收到。不要看也不要改任何文件。" 2>/dev/null | grep -q '收到'; then
+    pass "codex-worker"
+  else
+    fail "codex-worker 没按预期回复（看 $KIT/state/codex 最新日志）"
+  fi
+  rm -rf "$d"
+fi
+
+# ---- 汇总 ----------------------------------------------------------------
+printf '\n通过 %s 项，警告 %s 项，失败 %s 项。\n' "$ok" "$warned" "$bad"
+if [ "$bad" -gt 0 ]; then
+  printf '\n有硬失败。配置类问题改 %s；模型下线就改这一处即可。\n' "$MODELS"
+  exit 1
+fi
+exit 0

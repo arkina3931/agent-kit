@@ -1,0 +1,447 @@
+#!/usr/bin/env bash
+# orca-fanout — 一次把一条需求拆成一组 Task，按依赖建好 DAG，再并行起 worker。
+#
+# 为什么要它：并行派活最容易翻车的不是并发本身，是「谁等谁」。
+# 前后端并行时后端必须先定契约，审查必须等在实现之后 —— 这些顺序靠人记
+# 迟早会错。这里把顺序写成 --deps，由 Orca 的 Task 状态机替你守：
+# 依赖没完成的 Task 不会变成 ready，也就不会被派出去。
+#
+# 但它不是「什么都自动」。拆分方案仍然要人写（spec 文件），
+# 脚本只负责按这份方案建 Task、按依赖放行、把 worker 起起来。
+#
+# 用法：
+#   orca-fanout <计划文件> [选项]
+#   orca-fanout --example          打印计划文件模板
+#
+# 计划文件（TOML 风格的极简段落，不引第三方解析器）：
+#
+#   [run]
+#   objective = "实现结算页前后端"
+#   base-branch = "origin/main"        # 可选：所有工作树同一个起点
+#
+#   [task.backend]
+#   title = "结算接口"
+#   slot = "worker"                    # worker | frontend
+#   spec = "backend.md"                # 相对计划文件所在目录
+#   deps = []                          # 可选：依赖的 Task 名
+#   group = "impl"                     # 可选：分组用的父 Task 名
+#
+#   [task.frontend]
+#   title = "结算页 UI"
+#   slot = "frontend"
+#   spec = "frontend.md"
+#   deps = ["backend"]
+#
+# 选项：
+#   --dry-run           只建 Task DAG，不起 worker，把计划打出来
+#   --max-concurrent <n> 同时最多起几个 worker，默认 3（Orca 侧建议不超过 4）
+#   --run <id>          加入已有 Run，不新建
+#   --example           打印模板后退出
+#   --json              只打印结构化结果
+#   -h, --help
+#
+# 退出码：0 全部成功；1 参数或计划文件错误；2 Orca 调用失败；3 有 worker 起失败。
+
+set -uo pipefail
+
+KIT="${AGENT_KIT:-$HOME/.agent-kit}"
+STATE="$KIT/state/orca"
+RUN_DIR="$STATE/runs"
+AK_PROG="orca-fanout"
+
+die() { printf 'orca-fanout: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
+
+DRY=0
+MAX_CONCURRENT=3
+RUN_OVERRIDE=""
+JSON_OUT=0
+PLAN=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1; shift ;;
+    --max-concurrent) [ $# -ge 2 ] || die "--max-concurrent 需要参数"; MAX_CONCURRENT="$2"; shift 2 ;;
+    --run) [ $# -ge 2 ] || die "--run 需要参数"; RUN_OVERRIDE="$2"; shift 2 ;;
+    --example) EXAMPLE=1; shift ;;
+    --json) JSON_OUT=1; shift ;;
+    -h|--help) usage ;;
+    -*) die "未知选项 $1（-h 看用法）" ;;
+    *) PLAN="$1"; shift ;;
+  esac
+done
+
+if [ "${EXAMPLE:-0}" -eq 1 ]; then
+  cat <<'EOF'
+[run]
+objective = "实现结算页前后端"
+base-branch = "origin/main"
+
+[task.backend]
+title = "结算接口"
+slot = "worker"
+spec = "backend.md"
+deps = []
+
+[task.frontend]
+title = "结算页 UI"
+slot = "frontend"
+spec = "frontend.md"
+deps = ["backend"]
+EOF
+  exit 0
+fi
+
+[ -n "$PLAN" ] || die "用法：orca-fanout <计划文件> [选项]（--example 看模板）"
+[ -f "$PLAN" ] || die "计划文件不存在：$PLAN"
+PLAN="$(cd "$(dirname "$PLAN")" && pwd)/$(basename "$PLAN")"
+PLAN_DIR="$(dirname "$PLAN")"
+case "$MAX_CONCURRENT" in ''|*[!0-9]*) die "--max-concurrent 必须是整数" ;; esac
+[ "$MAX_CONCURRENT" -ge 1 ] || die "--max-concurrent 至少 1"
+
+. "$KIT/lib.sh"
+ak_load_models
+ORCA="$(ak_orca_bin)" || die "找不到 orca / orca-ide。这是 Orca 会话内的工具，外部终端请用 codex-worker。"
+command -v jq >/dev/null 2>&1 || die "找不到 jq"
+ak_orca_ready || die "Orca runtime 不可达。先启动 Orca。"
+
+orca_json() { timeout 120 "$ORCA" "$@" --json 2>&1; }
+
+# ---- 解析计划文件 ----------------------------------------------------------
+# 不用 TOML 库：这里只需要 `[section]` 加 `key = value` 两层，
+# 引一个依赖反而多一个会坏的东西。规则：
+#   - `#` 到行尾是注释（只在引号外）
+#   - 字符串用双引号，支持 \"
+#   - 数组只支持 ["a", "b"] 这种字符串数组
+parse_plan() {
+  awk '
+    function trim(s) { gsub(/^[ \t]+/, "", s); gsub(/[ \t]+$/, "", s); return s }
+    # 取字符串值：以引号开头就取到配对的闭引号为止（后面可能跟行内注释），
+    # 不处理转义的 \\\" 之外的场景 —— 计划文件里用不到更花的形式。
+    function unq(s,   i, c, inner) {
+      s = trim(s)
+      if (substr(s, 1, 1) != "\"") {
+        h = index(s, "#"); if (h > 0) s = substr(s, 1, h - 1)
+        return trim(s)
+      }
+      for (i = 2; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == "\\") { i++; continue }
+        if (c == "\"") break
+      }
+      if (i > length(s)) return substr(s, 2)   # 没闭合，按原样吞掉
+      inner = substr(s, 2, i - 2)
+      gsub(/\\"/, "\"", inner)
+      return inner
+    }
+    function section_of(line,   s) {
+      s = trim(line)
+      if (s == "[run]") return "run"
+      if (substr(s, 1, 6) == "[task." && substr(s, length(s), 1) == "]") {
+        gsub(/^\[task\./, "", s); gsub(/\]$/, "", s)
+        return "task:" s
+      }
+      return ""
+    }
+    BEGIN { n = 0; objective = ""; base = ""; cur = ""; section = "" }
+    /^[ \t]*$/ { next }
+    /^[ \t]*#/ { next }
+    {
+      sec = section_of($0)
+      if (sec != "") {
+        if (sec == "run") { section = "run" }
+        else { section = "task"; cur = substr(sec, 6); n++; name[n] = cur }
+        next
+      }
+    }
+    index($0, "=") {
+      eq = index($0, "=")
+      key = trim(substr($0, 1, eq - 1))
+      val = substr($0, eq + 1)   # 注释与引号的取舍统一交给 unq
+      if (section == "run") {
+        if (key == "objective") objective = unq(val)
+        else if (key == "base-branch") base = unq(val)
+      } else if (section == "task") {
+        if (key == "title")      title[cur] = unq(val)
+        else if (key == "slot")  slot[cur] = unq(val)
+        else if (key == "spec")  spec[cur] = unq(val)
+        else if (key == "group") group[cur] = unq(val)
+        else if (key == "deps") {
+          # 数组不是字符串，unq 会把它当裸值留下来，注释得在这里切掉。
+          v = trim(val); h = index(v, "#"); if (h > 0) v = trim(substr(v, 1, h - 1))
+          deps[cur] = v
+        }
+      }
+      next
+    }
+    END {
+      printf "OBJECTIVE\t%s\n", objective
+      printf "BASE\t%s\n", base
+      for (i = 1; i <= n; i++) {
+        t = name[i]
+        d = deps[t]; if (d == "") d = "[]"
+        printf "TASK\t%s\t%s\t%s\t%s\t%s\t%s\n", t, title[t], slot[t], spec[t], d, group[t]
+      }
+    }
+  ' "$1"
+}
+
+PARSED="$(parse_plan "$PLAN")" || die "解析计划文件失败：$PLAN"
+OBJECTIVE="$(printf '%s\n' "$PARSED" | awk -F'\t' '$1=="OBJECTIVE"{print $2; exit}')"
+BASE_BRANCH="$(printf '%s\n' "$PARSED" | awk -F'\t' '$1=="BASE"{print $2; exit}')"
+TASK_LINES="$(printf '%s\n' "$PARSED" | awk -F'\t' '$1=="TASK"')"
+[ -n "$TASK_LINES" ] || die "计划里没有 [task.*] 段：$PLAN"
+
+# 校验：每个 task 必须有 title / slot / spec，slot 必须是认识的槽位，
+# deps 里的名字必须真的存在，spec 文件必须真的在。
+declare -A SEEN_TITLE SEEN_SLOT SEEN_SPEC SEEN_GROUP DEPS_OF
+declare -a ORDER
+while IFS=$'\t' read -r _ tname ttitle tslot tspec tdeps tgroup; do
+  [ -n "$tname" ] || continue
+  [ -n "$ttitle" ] || die "task.$tname 缺 title"
+  [ -n "$tslot" ] || die "task.$tname 缺 slot"
+  [ -n "$tspec" ] || die "task.$tname 缺 spec"
+  ak_slot_vars "$tslot" >/dev/null || die "task.$tname 的 slot=$tslot 不认识（可选：worker frontend review gemini-plan gemini-copy gemini-risk）"
+  spec_path="$tspec"
+  case "$spec_path" in /*) ;; *) spec_path="$PLAN_DIR/$tspec" ;; esac
+  [ -f "$spec_path" ] || die "task.$tname 的 spec 文件不存在：$spec_path"
+  ORDER+=("$tname")
+  SEEN_TITLE["$tname"]="$ttitle"
+  SEEN_SLOT["$tname"]="$tslot"
+  SEEN_SPEC["$tname"]="$spec_path"
+  SEEN_GROUP["$tname"]="$tgroup"
+  DEPS_OF["$tname"]="$tdeps"
+done <<<"$TASK_LINES"
+
+# 依赖必须是本计划里的 Task。指向不存在的名字会变成永远 ready 不了的死 Task。
+for t in "${ORDER[@]}"; do
+  d="${DEPS_OF[$t]}"
+  [ "$d" = "[]" ] || [ -n "$d" ] || continue
+  # 用 jq 把 ["a","b"] 拆成一行一个，顺手校验它是合法的字符串数组。
+  printf '%s' "$d" | jq -e 'type=="array" and all(.[]; type=="string")' >/dev/null 2>&1 \
+    || die "task.$t 的 deps 不是合法的字符串数组：$d（写成 [\"a\", \"b\"]）"
+  while IFS= read -r dep; do
+    [ -n "$dep" ] || continue
+    [ -n "${SEEN_TITLE[$dep]:-}" ] || die "task.$t 依赖的 '$dep' 不在本计划里"
+  done < <(printf '%s' "$d" | jq -r '.[]')
+done
+
+# ---- 建 Run ---------------------------------------------------------------
+RUN="$RUN_OVERRIDE"
+NEW_RUN_FROM_FILE=0
+if [ -z "$RUN" ]; then
+  repo_id="$(git -C "$PLAN_DIR" rev-parse --absolute-git-dir 2>/dev/null || printf '%s' "$PLAN_DIR")"
+  run_key="$(printf '%s' "$repo_id" | sha1sum | cut -c1-12)"
+  mkdir -p "$RUN_DIR"
+  run_file="$RUN_DIR/$run_key.current"
+  # fan-out 开的是新的一条线，不沿用 orca-worker 记下的旧 Run：
+  # 一条 Run 对应一个目标，混进去会让「什么算做完」变得说不清。
+  [ -z "$OBJECTIVE" ] && OBJECTIVE="fanout $(basename "$PLAN")"
+  raw="$(orca_json orchestration run-create --objective "$OBJECTIVE")"
+  if ! printf '%s' "$raw" | jq -e '.ok == true' >/dev/null 2>&1; then
+    die "建 Run 失败：$(ak_orca_error "$raw")"
+  fi
+  RUN="$(printf '%s' "$raw" | jq -r '.result.runId // .result.id // empty')"
+  [ -n "$RUN" ] || die "建 Run 没拿到 ID：$(printf '%s' "$raw" | head -c 300)"
+  printf '%s\n' "$RUN" >"$run_file"
+  NEW_RUN_FROM_FILE=1
+fi
+
+mkdir -p "$STATE"
+log="$STATE/fanout-$(date +%Y%m%d-%H%M%S).log"
+printf '## orca-fanout plan=%s run=%s\n' "$PLAN" "$RUN" >"$log"
+
+# ---- 按依赖分层 ------------------------------------------------------------
+# 同一层内的 Task 互不依赖，可以并行；层与层之间必须等。
+# 用最朴素的拓扑分层：反复剥掉「所有依赖都已就绪」的那些。
+declare -A BUILT_TASK_ID
+declare -A LAYER
+declare -a REMAINING=("${ORDER[@]}")
+layer=0
+total="${#ORDER[@]}"
+while [ "${#REMAINING[@]}" -gt 0 ]; do
+  layer=$((layer + 1))
+  next=()
+  progressed=0
+  for t in "${REMAINING[@]}"; do
+    ready=1
+    for dep in $(printf '%s' "${DEPS_OF[$t]}" | jq -r '.[]?' 2>/dev/null); do
+      # 依赖必须落在**更早**的层。同一层里刚被放进去的兄弟不能算就绪，
+      # 否则 A→B 会被排进同一层，两个 worker 就并行跑起来了。
+      dep_layer="${LAYER[$dep]:-}"
+      if [ -z "$dep_layer" ] || [ "$dep_layer" -ge "$layer" ]; then
+        ready=0; break
+      fi
+    done
+    if [ "$ready" -eq 1 ]; then LAYER["$t"]="$layer"; progressed=1; else next+=("$t"); fi
+  done
+  if [ "$progressed" -eq 0 ]; then
+    die "计划里的依赖成环，排不出顺序：${REMAINING[*]}"
+  fi
+  REMAINING=("${next[@]}")
+done
+max_layer=$layer
+
+# ---- 建 Task DAG -----------------------------------------------------------
+# Task 建在「先建图、再派人」两步之后。分层顺序既是派活顺序，
+# 也是建 Task 的顺序 —— 这样每个 Task 建出来时它依赖的 ID 已经有了，
+# --deps 能在 create 阶段一次接上（Orca 之后改不了依赖）。
+
+build_task() {
+  local t="$1"
+  local title="${SEEN_TITLE[$t]}"
+  local spec_file="${SEEN_SPEC[$t]}"
+  # --spec 走文件，避免长 spec 在 argv 里被截断或转义出错。
+  local -a dep_arg=()
+  local dep_ids=() dep
+  while IFS= read -r dep; do
+    [ -n "$dep" ] || continue
+    dep_ids+=("${BUILT_TASK_ID[$dep]}")
+  done < <(printf '%s' "${DEPS_OF[$t]}" | jq -r '.[]?' 2>/dev/null)
+  if [ "${#dep_ids[@]}" -gt 0 ]; then
+    dep_arg=(--deps "$(printf '%s\n' "${dep_ids[@]}" | jq -R . | jq -sc .)")
+  fi
+  local out rc
+  out="$(timeout 120 "$ORCA" orchestration task-create \
+    --run "$RUN" \
+    --task-title "$title" \
+    --spec-file "$spec_file" \
+    "${dep_arg[@]}" \
+    --json 2>&1)"
+  rc=$?
+  printf 'task-create %s rc=%s\n%s\n' "$t" "$rc" "$out" >>"$log"
+  if [ "$rc" -ne 0 ] || ! printf '%s' "$out" | jq -e '.ok == true' >/dev/null 2>&1; then
+    printf 'orca-fanout: 建 Task "%s" 失败：%s\n' "$title" "$(ak_orca_error "$out")" >&2
+    return 1
+  fi
+  BUILT_TASK_ID["$t"]="$(printf '%s' "$out" | jq -r '.result.taskId // .result.id // empty')"
+  [ -n "${BUILT_TASK_ID[$t]}" ] || { printf 'orca-fanout: Task "%s" 没返回 ID\n' "$title" >&2; return 1; }
+  return 0
+}
+
+# 按层建，不按计划文件里的书写顺序建：一个 Task 的 --deps 要的是它依赖的
+# Task ID，那些 ID 必须已经在手上。Orca 的依赖只在 create 阶段收，
+# 之后没有改依赖的命令，所以顺序不能错。
+for ((l = 1; l <= max_layer; l++)); do
+  for t in "${ORDER[@]}"; do
+    [ "${LAYER[$t]}" -eq "$l" ] || continue
+    build_task "$t" || exit 2
+  done
+done
+
+if [ "$DRY" -eq 1 ]; then
+  printf '\n=== 计划（--dry-run，已建 Task，未起 worker）===\n'
+  printf 'Run：%s\n' "$RUN"
+  for t in "${ORDER[@]}"; do
+    printf '  [%s] %-20s slot=%-9s id=%s\n' "${LAYER[$t]}" "$t" "${SEEN_SLOT[$t]}" "${BUILT_TASK_ID[$t]}"
+  done
+  printf '\nTask 已建好但没人认领。要起 worker，去掉 --dry-run 重跑，或用：\n'
+  printf '  orca-worker --run %s --task <task_id> "<任务>"\n' "$RUN"
+  [ "$JSON_OUT" -eq 1 ] && jq -n --arg run "$RUN" \
+    --argjson tasks "$(for t in "${ORDER[@]}"; do printf '{"name":"%s","id":"%s","layer":%s,"slot":"%s"}\n' \
+      "$t" "${BUILT_TASK_ID[$t]}" "${LAYER[$t]}" "${SEEN_SLOT[$t]}"; done | jq -sc .)" \
+    '{run:$run, dryRun:true, tasks:$tasks}'
+  exit 0
+fi
+
+# ---- 按层起 worker ---------------------------------------------------------
+# 同层最多 MAX_CONCURRENT 个同时在飞，跑完一批再进下一批。
+# 同层里的 worker 全起完就结束本轮，Orca 会在它们回报时唤醒主控。
+start_worker() {
+  local t="$1"
+  local title="${SEEN_TITLE[$t]}"
+  local spec_file="${SEEN_SPEC[$t]}"
+  local slot="${SEEN_SLOT[$t]}"
+  # 每个 Task 一个新工作树，名字必须互不相同，否则几路会挤进同一个名字里，
+  # 后面的 Orca 会拒。用 task 名做后缀，比从标题里切一段更稳（标题可能重复）。
+  local wt_name="$t"
+  local args=(--run "$RUN" --task "${BUILT_TASK_ID[$t]}" --title "$title" --name "$wt_name")
+  [ -n "$BASE_BRANCH" ] && args+=(--base-branch "$BASE_BRANCH")
+  [ "$slot" = "frontend" ] && args+=(--frontend)
+  # 复用 orca-worker：型号、简报、agent 选择的规则只写在一处。
+  # 它输出的是人看的回执，这里只要退出码和 dispatch。
+  local out rc
+  out="$("$KIT/bin/orca-worker" "${args[@]}" "$(cat "$spec_file")" 2>&1)"
+  rc=$?
+  printf 'start %s rc=%s\n%s\n' "$t" "$rc" "$out" >>"$log"
+  if [ "$rc" -ne 0 ]; then
+    printf 'orca-fanout: 起 worker "%s" 失败（exit %s）\n' "$title" "$rc" >&2
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  dispatch="$(printf '%s' "$out" | sed -n 's/^dispatch：\(.*\)$/\1/p' | head -1)"
+  [ -n "$dispatch" ] || dispatch="?"
+  printf '%s\t%s\t%s\n' "$t" "${BUILT_TASK_ID[$t]}" "$dispatch"
+  return 0
+}
+
+failed=0
+: >"$STATE/.fanout-started"
+# 一次最多起 MAX_CONCURRENT 个。Orca 的 worker-start 每个都要等到 agent ready
+# （通常 10 秒左右），真串起来起十个就是两分钟纯等待；而且同时活着的 worker
+# 太多，人反而盯不过来。超出的部分留给下一次调用，由 orca-status 提示续派。
+started=0
+pending_layers=()
+for ((l = 1; l <= max_layer; l++)); do
+  batch=()
+  for t in "${ORDER[@]}"; do [ "${LAYER[$t]}" -eq "$l" ] && batch+=("$t"); done
+  [ "${#batch[@]}" -gt 0 ] && pending_layers+=("$l")
+done
+
+for l in "${pending_layers[@]}"; do
+  batch=()
+  for t in "${ORDER[@]}"; do [ "${LAYER[$t]}" -eq "$l" ] && batch+=("$t"); done
+  [ "${#batch[@]}" -gt 0 ] || continue
+
+  [ "$JSON_OUT" -eq 1 ] || printf '\n--- 第 %s 层（%s 个 Task）---\n' "$l" "${#batch[@]}"
+  # 同层并行起：把它们丢到后台再统一等，别一个接一个串行等 ready。
+  declare -a bg_pids=() bg_names=()
+  for t in "${batch[@]}"; do
+    if [ "$started" -ge "$MAX_CONCURRENT" ]; then
+      [ "$JSON_OUT" -eq 1 ] || printf '  · %-20s 留到下一次（本次已起满 %s 个）\n' "$t" "$MAX_CONCURRENT"
+      continue
+    fi
+    d="$(mktemp -d)"
+    ( start_worker "$t" >"$d/out" 2>"$d/err"; echo "$?" >"$d/rc" ) &
+    bg_pids+=("$!")
+    bg_names+=("$t:$d")
+    started=$((started + 1))
+  done
+  # 等这一批全部有结论，再进下一层 —— 下一层的 Task 依赖本层的结果。
+  for pid in "${bg_pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+
+  for entry in "${bg_names[@]}"; do
+    t="${entry%%:*}"; d="${entry#*:}"
+    rc="$(cat "$d/rc" 2>/dev/null || echo 1)"
+    out="$(cat "$d/out" 2>/dev/null)"
+    if [ "${rc:-1}" -eq 0 ] && [ -n "$out" ]; then
+      printf '%s\n' "$out" >>"$STATE/.fanout-started"
+      [ "$JSON_OUT" -eq 1 ] || printf '  ✔ %-20s task=%s dispatch=%s\n' \
+        "$t" "${BUILT_TASK_ID[$t]}" "$(printf '%s' "$out" | cut -f3)"
+    else
+      failed=$((failed + 1))
+      [ "$JSON_OUT" -eq 1 ] || printf '  ✘ %-20s 起失败（见 %s）\n' "$t" "$log"
+      cat "$d/err" >>"$log" 2>/dev/null || true
+    fi
+    rm -rf "$d"
+  done
+  unset bg_pids bg_names
+done
+
+if [ "$JSON_OUT" -eq 1 ]; then
+  jq -n --arg run "$RUN" --arg log "$log" \
+    --argjson started "$(jq -Rn '[inputs | select(length>0) | split("\t") | {name:.[0], taskId:.[1], dispatch:.[2]}]' <"$STATE/.fanout-started")" \
+    --argjson failed "$failed" \
+    '{run:$run, log:$log, started:$started, failed:$failed}'
+else
+  printf '\n=== fan-out 完成 ===\n'
+  printf 'Run：%s\n' "$RUN"
+  printf '起了 %s 个 worker，失败 %s 个。\n' "$(wc -l <"$STATE/.fanout-started" | tr -d ' ')" "$failed"
+  printf '\nOrca 会在它们回报时唤醒你；不要轮询。要看全局：\n'
+  printf '  orca-status --run %s --mail\n' "$RUN"
+  printf '日志：%s\n' "$log"
+fi
+rm -f "$STATE/.fanout-started"
+
+[ "$failed" -gt 0 ] && exit 3
+exit 0

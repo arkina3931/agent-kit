@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# orca-status — 一条命令看清当前 Run 里的全部 worker 与 Task。只读。
+#
+# 存在的理由：并行派活以后，主控最贵的一步是「现在谁做完了、谁卡住了、该我拍板什么」。
+# 让它自己去 parse 三份 JSON、再对齐 dispatch 和 task，每看一次全局就烧一次 Token。
+# 这里把三份 JSON 压成一张表，主控只读这张表。
+#
+# 只读：不派活、不改状态、不发消息。看一眼不会影响任何 worker。
+#
+# 用法：
+#   orca-status                  当前 Run 的一张表
+#   orca-status --mail           顺便收一次未读消息（会标记已读）
+#   orca-status --all            列出本机所有 Run 的概况
+#   orca-status --run <id>       指定 Run
+#   orca-status --json           输出结构化结果，便于脚本消费
+#
+# 退出码：0 正常；1 环境错误；2 Orca 不可达；3 没有绑定的 Run。
+
+set -uo pipefail
+
+KIT="${AGENT_KIT:-$HOME/.agent-kit}"
+RUN_DIR="$KIT/state/orca/runs"
+AK_PROG="orca-status"
+MAIL=0
+ALL=0
+JSON_OUT=0
+RUN_OVERRIDE=""
+
+die() { printf 'orca-status: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mail) MAIL=1; shift ;;
+    --all) ALL=1; shift ;;
+    --json) JSON_OUT=1; shift ;;
+    --run) [ $# -ge 2 ] || die "--run 需要参数"; RUN_OVERRIDE="$2"; shift 2 ;;
+    -h|--help) usage ;;
+    *) die "未知参数 $1（-h 看用法）" ;;
+  esac
+done
+
+. "$KIT/lib.sh"
+
+ORCA="$(ak_orca_bin)" || die "找不到 orca / orca-ide
+在 Orca 托管终端里应自动注入 ORCA_CLI_COMMAND；外部终端请确认 Orca 已安装。"
+command -v jq >/dev/null 2>&1 || die "找不到 jq"
+ak_orca_ready || die "Orca runtime 不可达。先启动 Orca。"
+
+orca_json() { timeout 45 "$ORCA" "$@" --json 2>&1; }
+
+if [ "$ALL" -eq 1 ]; then
+  raw="$(orca_json orchestration run-list --limit 40)" || { printf '%s\n' "$raw" >&2; die "run-list 调用失败"; }
+  if [ "$JSON_OUT" -eq 1 ]; then
+    printf '%s\n' "$raw" | jq '.result'
+    exit 0
+  fi
+  n="$(printf '%s' "$raw" | jq -r '(.result.runs // []) | length' 2>/dev/null)"
+  if [ "${n:-0}" -eq 0 ]; then
+    printf '本机没有 Run。派第一个 worker 时会自动建一个。\n'
+    exit 0
+  fi
+  printf '=== 本机的 Run ===\n'
+  printf '%s' "$raw" | jq -r '
+    .result.runs[]? |
+    [ (.id // .runId // "?"),
+      (.title // .objective // .name // "（无标题）"),
+      (.taskCount // "-" | tostring),
+      (.createdAt // .updatedAt // "")
+    ] | @tsv' 2>/dev/null |
+  awk -F'\t' '{ printf "  %-22s %-46s tasks=%s\n", $1, $2, $3 }'
+  printf '\n用 orca-status --run <id> 看某一条的明细。\n'
+  exit 0
+fi
+
+# ---- 定位 Run --------------------------------------------------------------
+RUN="$RUN_OVERRIDE"
+if [ -z "$RUN" ]; then
+  # 优先用 orca-worker 记下的那条；没有就问 Orca 当前绑定了什么。
+  if repo_id="$(git -C "$(pwd)" rev-parse --absolute-git-dir 2>/dev/null)"; then
+    f="$RUN_DIR/$(printf '%s' "$repo_id" | sha1sum | cut -c1-12).current"
+    [ -f "$f" ] && RUN="$(cat "$f" 2>/dev/null)"
+  fi
+fi
+if [ -z "$RUN" ]; then
+  RUN="$(orca_json orchestration run-current | jq -r '.result.runId // empty' 2>/dev/null)"
+fi
+[ -n "$RUN" ] || die "没有绑定的 Run。先在某个仓库里派一次活（orca-worker \"<任务>\"），或用 --run <id> / --all 指定。"
+
+tasks_raw="$(orca_json orchestration task-list --run "$RUN")"
+workers_raw="$(orca_json orchestration worker-list --run "$RUN")"
+gates_raw="$(orca_json orchestration gate-list --run "$RUN" 2>/dev/null || printf '{"ok":true,"result":{"gates":[]}}')"
+
+if ! printf '%s' "$tasks_raw" | jq -e '.ok == true' >/dev/null 2>&1; then
+  die "读不到 Task 列表：$(ak_orca_error "$tasks_raw")"
+fi
+
+if [ "$JSON_OUT" -eq 1 ]; then
+  jq -n --arg run "$RUN" \
+    --argjson tasks "$(printf '%s' "$tasks_raw" | jq '.result.tasks // []')" \
+    --argjson workers "$(printf '%s' "$workers_raw" | jq '.result.workers // []' 2>/dev/null || echo '[]')" \
+    --argjson gates "$(printf '%s' "$gates_raw" | jq '.result.gates // []' 2>/dev/null || echo '[]')" \
+    '{run:$run, tasks:$tasks, workers:$workers, gates:$gates}'
+  exit 0
+fi
+
+# ---- 汇总成一张表 ----------------------------------------------------------
+# Task 是责任，Dispatch 是尝试。一个 Task 可能换过好几个 worker，
+# 所以两张表分开打，用 taskId 对齐，不要合成一张看起来像一一对应的表。
+printf '=== Run %s ===\n' "$RUN"
+
+n_workers="$(printf '%s' "$workers_raw" | jq -r '(.result.workers // []) | length' 2>/dev/null)"
+if [ "${n_workers:-0}" -eq 0 ]; then
+  printf '\n还没有 worker。\n'
+else
+  printf '\nworker（Dispatch = 一次尝试）\n'
+  printf '%s' "$workers_raw" | jq -r '
+    .result.workers[]? |
+    [ (.dispatchId // "?"),
+      (.state // "?"),
+      (.liveness // "?"),
+      ((.agent // "") | split("/")[0]),
+      ((.workspace // "") | split("/") | last)
+    ] | @tsv' 2>/dev/null |
+  awk -F'\t' '{
+    marker = ($2 == "succeeded") ? "✔" : (($2 == "failed") ? "✘" : (($2 == "ready" || $2 == "dispatched") ? "…" : "·"))
+    live = ($3 == "live") ? "运行中" : (($3 == "exited") ? "已退出" : "未确认")
+    # CJK 一个字符占两列，awk 按字符数算会错位。这里不追求严格对齐，
+    # 只用制表符把字段分开，让终端自己排 —— 比手工补空格可靠。
+    printf "  %s  %-20s %-10s %-8s %-12s %s\n", marker, $1, $2, live, $4, $5
+  }'
+fi
+
+n_tasks="$(printf '%s' "$tasks_raw" | jq -r '(.result.tasks // []) | length' 2>/dev/null)"
+if [ "${n_tasks:-0}" -eq 0 ]; then
+  printf '\n还没有 Task。\n'
+else
+  printf '\nTask（责任）\n'
+  printf '%s' "$tasks_raw" | jq -r '
+    .result.tasks[]? |
+    [ (.id // "?"),
+      (.status // "?"),
+      ((.title // .taskTitle // "（无标题）") | .[0:40])
+    ] | @tsv' 2>/dev/null |
+  awk -F'\t' '{
+    marker = ($2 == "completed") ? "✔" : (($2 == "failed") ? "✘" : (($2 == "blocked") ? "⏸" : (($2 == "ready") ? "▶" : "…")))
+    printf "  %s %-20s %-12s %s\n", marker, $1, $2, $3
+  }'
+  ready="$(printf '%s' "$tasks_raw" | jq -r '[.result.tasks[]? | select(.status=="ready")] | length' 2>/dev/null)"
+  blocked="$(printf '%s' "$tasks_raw" | jq -r '[.result.tasks[]? | select(.status=="blocked")] | length' 2>/dev/null)"
+  [ "${ready:-0}" -gt 0 ] && printf '  → %s 个 Task 处于 ready：可以派 worker（worker-start --task <id>）\n' "$ready"
+  [ "${blocked:-0}" -gt 0 ] && printf '  → %s 个 Task 被卡住：多半在等决策门或依赖\n' "$blocked"
+fi
+
+n_gates="$(printf '%s' "$gates_raw" | jq -r '[(.result.gates // [])[]? | select(.status=="pending" or (.status|not))] | length' 2>/dev/null)"
+if [ "${n_gates:-0}" -gt 0 ]; then
+  printf '\n等你拍板的决策门\n'
+  printf '%s' "$gates_raw" | jq -r '
+    (.result.gates // [])[]? | select(.status=="pending" or (.status|not)) |
+    [ (.id // "?"), ((.question // "") | .[0:60]), ((.options // []) | join(" / ")) ] | @tsv' 2>/dev/null |
+  awk -F'\t' '{ printf "  %-22s %s\n     可选：%s\n", $1, $2, ($3=="" ? "（自由作答）" : $3) }'
+  printf '  → orca orchestration gate-resolve --id <id> --resolution "<选择>"\n'
+fi
+
+if [ "$MAIL" -eq 1 ]; then
+  mail_raw="$(orca_json orchestration check --types worker_done,escalation,decision_gate,question 2>/dev/null || true)"
+  if printf '%s' "$mail_raw" | jq -e '.ok == true' >/dev/null 2>&1; then
+    n_mail="$(printf '%s' "$mail_raw" | jq -r '[(.result.messages // [])[]?] | length' 2>/dev/null)"
+    if [ "${n_mail:-0}" -gt 0 ]; then
+      printf '\n未读消息\n'
+      printf '%s' "$mail_raw" | jq -r '
+        (.result.messages // [])[]? |
+        [ (.type // "?"), (.subject // "（无主题）"), (.id // "") ] | @tsv' 2>/dev/null |
+      awk -F'\t' '{ printf "  [%-14s] %s\n     id=%s\n", $1, $2, $3 }'
+      printf '  → 问你的用 orca orchestration reply --id <id> --body "<回答>"\n'
+    else
+      printf '\n没有未读消息。\n'
+    fi
+  else
+    printf '\n（收消息失败：%s）\n' "$(ak_orca_error "$mail_raw")"
+  fi
+fi
+
+printf '\n'

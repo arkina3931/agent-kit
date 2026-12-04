@@ -1,0 +1,406 @@
+#!/usr/bin/env bash
+# orca-worker — 在 Orca 会话里把攻坚任务派给 Codex / Antigravity worker。
+#
+# 和 codex-worker 的分工：
+#   - orca-worker   Orca 会话内用。工作树、终端、Diff 面板都由 Orca 纳管，
+#                   跑完 Orca 会唤醒主控。不轮询、不等待。
+#   - codex-worker  外部终端 / SSH 用，走 codex exec（direct），没有面板。
+#
+# Run 是并行协作的单位。同一个 Run 里的 worker 才共享 Task 列表、能互相 @、
+# 决策门才收得拢。所以本脚本默认沿用「本仓库上一次派活的 Run」（记在
+# state/orca/runs/），第一个 worker 顺手把 Run 建出来，后面的加入它。
+# 要开一条互不相干的新线，用 --new-run。
+#
+# 型号与档位从 models.env 读，不手写；简报写到仓库外的 state/orca/，
+# 不污染 git status。
+#
+# 用法：
+#   orca-worker [选项] "<任务>"
+#   orca-worker --resume <dispatch_id> "<追加>"
+#   orca-worker --read <dispatch_id>
+#
+# 选项：
+#   --name <名字>       新工作树的名字，默认从任务摘要生成
+#   --frontend          前端实现：用 AK_FRONTEND_* 槽位，派给 Antigravity
+#   --hard              攻坚档：用 AK_HARD_*（重要问题升档）。与 --frontend 互斥
+#   --current           在当前位置干活，不新建工作树（只读/轻任务才用）
+#   --agent <id>        Orca agent id，默认取 models.env 的 AK_ORCA_AGENT
+#   --model <id>        覆盖 models.env 的 AK_WORKER_MODEL
+#   --effort <level>    覆盖 models.env 的 AK_WORKER_EFFORT
+#   --title <文字>      面板里显示的任务标题
+#   --run <id>          加入指定 Run（默认沿用本仓库上一次的）
+#   --new-run           新建一个 Run，不沿用上一次的
+#   --task <id>         挂到已有 Task 上（orca-fanout 建好 DAG 后用）
+#   --at <path>         在已有的工作树里干活（续跑失败的 worker 时用）
+#   --retry-of <disp>   重派某个失败的 Dispatch（需配 --task，Orca 要求）
+#   --deps <json>       新 Task 的依赖，如 '["task_a","task_b"]'
+#   --parent <task_id>  新 Task 的父 Task，用于分组
+#   --base-branch <ref> 新工作树的起点，赛马时几条线必须同一个 ref
+#   --keep-open         跑完后保留 worker 会话（用户还要接着聊时才用）
+#   --resume <dispatch> 给已有 worker 追加任务；可能返回新的 dispatch ID
+#   --read <dispatch>   读取该 worker 的最近输出
+#   --no-brief          不写简报文件，直接把任务文本作为 spec
+#   --raw               只打印 worker-start 的原始 JSON
+#   -h, --help
+#
+# 环境变量：
+#   AGENT_KIT           默认 ~/.agent-kit
+#   ORCA_CLI_COMMAND    Orca 托管终端会自动注入；外部终端按 orca → orca-ide 解析
+#
+# 退出码：0 成功；1 参数或环境错误；2 Orca 调用失败。
+
+set -uo pipefail
+
+KIT="${AGENT_KIT:-$HOME/.agent-kit}"
+STATE="$KIT/state/orca"
+RUN_DIR="$STATE/runs"
+AK_PROG="orca-worker"
+
+die() { printf 'orca-worker: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
+
+NAME=""
+CURRENT=0
+FRONTEND=0
+HARD=0
+AGENT_OVERRIDE=""
+MODEL_OVERRIDE=""
+EFFORT_OVERRIDE=""
+TITLE=""
+RESUME=""
+READ=""
+NO_BRIEF=0
+RAW=0
+RUN_OVERRIDE=""
+NEW_RUN=0
+TASK_ID=""
+DEPS=""
+PARENT=""
+BASE_BRANCH=""
+KEEP_OPEN=0
+AT_PATH=""
+RETRY_OF=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --name) [ $# -ge 2 ] || die "--name 需要参数"; NAME="$2"; shift 2 ;;
+    --frontend) FRONTEND=1; shift ;;
+    --hard) HARD=1; shift ;;
+    --current) CURRENT=1; shift ;;
+    --agent) [ $# -ge 2 ] || die "--agent 需要参数"; AGENT_OVERRIDE="$2"; shift 2 ;;
+    --model) [ $# -ge 2 ] || die "--model 需要参数"; MODEL_OVERRIDE="$2"; shift 2 ;;
+    --effort) [ $# -ge 2 ] || die "--effort 需要参数"; EFFORT_OVERRIDE="$2"; shift 2 ;;
+    --title) [ $# -ge 2 ] || die "--title 需要参数"; TITLE="$2"; shift 2 ;;
+    --run) [ $# -ge 2 ] || die "--run 需要参数"; RUN_OVERRIDE="$2"; shift 2 ;;
+    --new-run) NEW_RUN=1; shift ;;
+    --task) [ $# -ge 2 ] || die "--task 需要参数"; TASK_ID="$2"; shift 2 ;;
+    --at) [ $# -ge 2 ] || die "--at 需要参数"; AT_PATH="$2"; shift 2 ;;
+    --retry-of) [ $# -ge 2 ] || die "--retry-of 需要参数"; RETRY_OF="$2"; shift 2 ;;
+    --deps) [ $# -ge 2 ] || die "--deps 需要参数"; DEPS="$2"; shift 2 ;;
+    --parent) [ $# -ge 2 ] || die "--parent 需要参数"; PARENT="$2"; shift 2 ;;
+    --base-branch) [ $# -ge 2 ] || die "--base-branch 需要参数"; BASE_BRANCH="$2"; shift 2 ;;
+    --keep-open) KEEP_OPEN=1; shift ;;
+    --resume) [ $# -ge 2 ] || die "--resume 需要参数"; RESUME="$2"; shift 2 ;;
+    --read) [ $# -ge 2 ] || die "--read 需要参数"; READ="$2"; shift 2 ;;
+    --no-brief) NO_BRIEF=1; shift ;;
+    --raw) RAW=1; shift ;;
+    -h|--help) usage ;;
+    -*) die "未知选项 $1（-h 看用法）" ;;
+    *) break ;;
+  esac
+done
+
+. "$KIT/lib.sh"
+
+ORCA="$(ak_orca_bin)" || die "找不到 orca / orca-ide。
+在 Orca 托管终端里应自动注入 ORCA_CLI_COMMAND；外部终端请确认 Orca 已安装。"
+command -v jq >/dev/null 2>&1 || die "找不到 jq"
+
+# --read 只读不派活，不需要任务文本。
+if [ -n "$READ" ]; then
+  timeout 60 "$ORCA" orchestration worker-read --dispatch "$READ" --json 2>&1
+  exit $?
+fi
+
+if [ -n "$RESUME" ]; then
+  [ $# -eq 1 ] || die "用法：orca-worker --resume <dispatch_id> \"<追加>\""
+  MSG="$1"
+else
+  [ $# -eq 1 ] || die "用法：orca-worker [选项] \"<任务>\""
+  MSG="$1"
+fi
+
+ak_load_models
+
+if [ -n "$RESUME" ]; then
+  # 追加不需要型号和档位，沿用原 worker。
+  mkdir -p "$STATE"
+  slug="$(printf '%s' "$MSG" | tr -cs '[:alnum:]' '-' | cut -c1-40 | sed 's/^-//; s/-$//')"
+  brief="$STATE/$(date +%Y%m%d-%H%M%S)-resume-${slug:-task}.brief.md"
+  if [ "$NO_BRIEF" -eq 1 ]; then
+    body_args=(--body "$MSG")
+  else
+    {
+      printf '%s\n' "$MSG"
+      printf '\n完成后必须发 worker_done 汇报；不要发进度邮件。\n'
+    } >"$brief"
+    body_args=(--body-file "$brief")
+  fi
+  local_out="$(timeout 120 "$ORCA" orchestration send \
+    --to "dispatch:$RESUME" \
+    --subject "${TITLE:-追加任务}" \
+    "${body_args[@]}" \
+    --json 2>&1)"
+  rc=$?
+  if [ "$RAW" -eq 1 ]; then
+    printf '%s\n' "$local_out"
+  else
+    printf '%s\n' "$local_out" | jq . 2>/dev/null || printf '%s\n' "$local_out"
+  fi
+  [ "$rc" -eq 0 ] || die "追加失败（exit $rc）。不要重试或换 ID，先看上面的输出。"
+
+  # 追加会开一个新的 follow-up Dispatch，dispatch id 随之变化。
+  # 不把新 ID 亮出来，用户下次续聊就会拿着过期的 ID。
+  new_dispatch="$(printf '%s' "$local_out" | jq -r '.result.dispatchId // empty' 2>/dev/null)"
+  printf '\n已追加到 worker %s。Orca 会在它回报时唤醒你。\n' "$RESUME"
+  if [ -n "$new_dispatch" ] && [ "$new_dispatch" != "$RESUME" ]; then
+    printf '注意：追加产生了新的 dispatch，后续请用它：%s\n' "$new_dispatch"
+    printf '  追加：orca-worker --resume %s "<追加>"\n' "$new_dispatch"
+    printf '  读取：orca-worker --read %s\n' "$new_dispatch"
+  fi
+  [ "$NO_BRIEF" -eq 0 ] && printf '简报：%s\n' "$brief"
+  exit 0
+fi
+
+# 派新活：准备型号槽位。
+# --hard 与 --frontend 互斥：前者是「同一个 Codex 升档」，后者是
+# 「换一个 agent（Antigravity）去写前端」。同时给说明调用方没想清楚要哪个。
+if [ "$FRONTEND" -eq 1 ] && [ "$HARD" -eq 1 ]; then
+  die "--hard 和 --frontend 互斥：前者给 Codex 升档，后者换 agent 给 Antigravity，选一个"
+fi
+if [ "$FRONTEND" -eq 1 ]; then
+  ak_slot AK_FRONTEND_MODEL AK_FRONTEND_EFFORT
+  DEFAULT_AGENT="${AK_ORCA_GEMINI_AGENT:-antigravity}"
+elif [ "$HARD" -eq 1 ]; then
+  ak_slot AK_HARD_MODEL AK_HARD_EFFORT
+  DEFAULT_AGENT="${AK_ORCA_AGENT:-codex}"
+else
+  ak_slot AK_WORKER_MODEL AK_WORKER_EFFORT
+  DEFAULT_AGENT="${AK_ORCA_AGENT:-codex}"
+fi
+AGENT="${AGENT_OVERRIDE:-$DEFAULT_AGENT}"
+MODEL="${MODEL_OVERRIDE:-$AK_MODEL}"
+EFFORT="${EFFORT_OVERRIDE:-$AK_EFFORT}"
+ak_check_effort "$EFFORT" "--effort"
+[ -n "$AGENT" ] || ak_die "$AK_MODELS 里 AK_ORCA_AGENT 为空。显式写 codex 等 Orca agent id"
+
+ak_orca_ready || die "Orca runtime 不可达（orca status --json 的 app.running / runtime.reachable 未同时为真）。
+先启动 Orca，或改用 codex-worker 走 direct 通道。
+这里故意不自动回退：回退会让 Orca 面板里看不到任务。"
+
+# ---- Run 绑定 --------------------------------------------------------------
+# 一个 Run 就是一个协作命名空间：Task 列表、群组地址、决策门都在 Run 里。
+# 每个 worker 各自开一个 Run 的话，并行派活就等于三条互不相干的线，
+# 主控既没法一次看全，也没法让它们互相看见 —— 所以默认沿用本仓库上一次的 Run。
+#
+# 但「一个 CLI 会话同一时刻只被围栏在一个 Run 上」：读别的 Run 可以，
+# 往别的 Run 里写会被 consumer_fenced 拒绝，得先用 run-use 把围栏挪过去。
+# 所以这里的分支是「跟着围栏走，而不是跟着一份记录走」：
+#   1. 显式 --run  → 用这个，必要时 run-use 迁移围栏
+#   2. --new-run   → 不指定，交给 Orca 建
+#   3. 其余        → 有围栏就用围栏那个（并行任务是同一个 Run，天然对齐）；
+#                    没有围栏才回落到记录里的，再没有就新建
+mkdir -p "$RUN_DIR"
+repo_id="$(git -C "$(pwd)" rev-parse --absolute-git-dir 2>/dev/null)" || repo_id="$(pwd)"
+run_key="$(printf '%s' "$repo_id" | sha1sum | cut -c1-12)"
+run_file="$RUN_DIR/$run_key.current"
+
+bound="$(timeout 20 "$ORCA" orchestration run-current --json 2>/dev/null | jq -r '.result.runId // empty')"
+
+RUN=""
+if [ "$NEW_RUN" -eq 1 ]; then
+  RUN=""                                   # 让 Orca 建一个新的
+elif [ -n "$RUN_OVERRIDE" ]; then
+  RUN="$RUN_OVERRIDE"
+  # 要写的 Run 不是本会话围栏的那个 → 先迁移围栏。
+  if [ -n "$bound" ] && [ "$bound" != "$RUN" ]; then
+    if timeout 30 "$ORCA" orchestration run-use --id "$RUN" --json >/dev/null 2>&1; then
+      printf 'orca-worker: 会话已切到 Run %s（原为 %s）。\n' "$RUN" "$bound" >&2
+    else
+      die "切不到 Run $RUN（当前绑在 $bound）。跨 Run 派活必须先把本会话 bind 过去"
+    fi
+  fi
+elif [ -n "$bound" ]; then
+  RUN="$bound"                             # 跟着围栏走，这是并行的常态
+elif [ -f "$run_file" ]; then
+  RUN="$(cat "$run_file" 2>/dev/null)"
+  # 记录要真的活着：Orca 重启或 reset 后旧 ID 会变成死引用。
+  if [ -n "$RUN" ] && ! timeout 30 "$ORCA" orchestration run-show --id "$RUN" --json >/dev/null 2>&1; then
+    printf 'orca-worker: 记录里的 Run %s 已经不可用，这次新建一个。\n' "$RUN" >&2
+    RUN=""
+    rm -f "$run_file"
+  fi
+fi
+
+mkdir -p "$STATE"
+slug="$(printf '%s' "$MSG" | tr -cs '[:alnum:]' '-' | cut -c1-40 | sed 's/^-//; s/-$//')"
+[ -n "$slug" ] || slug="task"
+run_id="$(date +%Y%m%d-%H%M%S)-${slug}"
+brief="$STATE/${run_id}.brief.md"
+
+# --task 与 --spec/--spec-file 互斥：挂到已有 Task 时，spec 已经存在那个 Task 上，
+# 再传一份就是两个来源打架，Orca 直接以 invalid_argument 拒绝。
+# 所以挂了 --task 就只走 Task，简报仍然写下来存档，只是不发给 worker-start。
+if [ -n "$TASK_ID" ]; then
+  spec_args=()
+  if [ "$NO_BRIEF" -eq 0 ]; then
+    {
+      if [ "$FRONTEND" -eq 1 ]; then
+        printf '你在模式 B：前端实现态（Orca worker）。遵守 ~/.gemini/GEMINI.md 的模式 B 边界：\n'
+        printf '只改简报允许的前端目录，不碰后端，不改已冻结契约，不臆造后端字段，不引入未批准依赖。\n\n'
+      fi
+      printf '%s\n' "$MSG"
+      printf '\n完成任务后必须发 worker_done 汇报；不要发进度邮件。\n'
+    } >"$brief"
+  fi
+elif [ "$NO_BRIEF" -eq 1 ]; then
+  spec_args=(--spec "$MSG")
+else
+  {
+    if [ "$FRONTEND" -eq 1 ]; then
+      # Antigravity 会读到全局 GEMINI.md 里的只读顾问规则，这里必须显式声明
+      # 本次是「模式 B：前端实现」，否则它会犹豫是否可以写文件。
+      printf '你在模式 B：前端实现态（Orca worker）。遵守 ~/.gemini/GEMINI.md 的模式 B 边界：\n'
+      printf '只改简报允许的前端目录，不碰后端，不改已冻结契约，不臆造后端字段，不引入未批准依赖。\n\n'
+    fi
+    printf '%s\n' "$MSG"
+    printf '\n完成任务后必须发 worker_done 汇报；不要发进度邮件。\n'
+  } >"$brief"
+  spec_args=(--spec-file "$brief")
+fi
+
+[ -n "$TITLE" ] || TITLE="$(printf '%s' "$MSG" | head -1 | cut -c1-60)"
+[ -n "$TITLE" ] || TITLE="$run_id"
+
+# 写代码默认新建子工作树，由 Orca 纳管；--current 才用当前位置。
+# 创建类参数（--name / --base-branch）只对 new-child 有效，
+# 对 current 传会被 Orca 拒绝，所以两条分支各配各的参数。
+if [ -n "$AT_PATH" ]; then
+  # 续跑失败的 worker：沿用原来那棵工作树，别新建。
+  # 新建会丢掉它攒下的中间结果，那正是重派最贵的地方。
+  [ -d "$AT_PATH" ] || die "--at 指定的工作树不存在：$AT_PATH"
+  AT_PATH="$(cd "$AT_PATH" && pwd)"
+  wt_args=(--worktree "path:$AT_PATH")
+  [ -n "$BASE_BRANCH" ] && die "--at 是在已有工作树里续跑，--base-branch 用不上"
+  [ -n "$NAME" ] && die "--at 是在已有工作树里续跑，--name 用不上"
+elif [ "$CURRENT" -eq 1 ]; then
+  wt_args=(--worktree current)
+  [ -n "$BASE_BRANCH" ] && die "--base-branch 只对新建工作树有效，--current 下没有起点可选"
+else
+  [ -n "$NAME" ] || NAME="$slug"
+  wt_args=(--worktree new-child --name "$NAME")
+  [ -n "$BASE_BRANCH" ] && wt_args+=(--base-branch "$BASE_BRANCH")
+fi
+
+# Task 相关参数：挂已有 Task，或给新 Task 加依赖与父级。
+task_args=()
+if [ -n "$TASK_ID" ]; then
+  task_args+=(--task "$TASK_ID")
+  # --deps / --parent 只在「新建 Task」时有意义。挂了已有 Task 还传它们，
+  # 要么被忽略要么被拒，两种都是静默出错，不如当场拦下来。
+  [ -n "$DEPS" ] && die "--task 挂的是已有 Task，--deps 用不上。要改依赖就重建 Task"
+  [ -n "$PARENT" ] && die "--task 挂的是已有 Task，--parent 用不上。要分组就在建 Task 时定"
+else
+  [ -n "$DEPS" ] && task_args+=(--deps "$DEPS")
+  [ -n "$PARENT" ] && task_args+=(--parent "$PARENT")
+fi
+# 重派失败的 Dispatch：--retry-of 按 Orca 的规定必须配 --task，
+# 而 --task 又和 spec 互斥 —— 所以「这一轮要做什么」不能塞进启动参数，
+# 得在起来之后用 send 送过去（见下面的 follow-up 段）。
+if [ -n "$RETRY_OF" ]; then
+  [ -n "$TASK_ID" ] || die "--retry-of 需要同时给 --task <失败的 task_id>（Orca 的硬要求）"
+  task_args+=(--retry-of "$RETRY_OF")
+fi
+run_args=()
+[ -n "$RUN" ] && run_args+=(--run "$RUN")
+[ "$KEEP_OPEN" -eq 1 ] && task_args+=(--keep-open)
+
+out="$(
+  timeout 180 "$ORCA" orchestration worker-start \
+    --environment local \
+    "${spec_args[@]}" \
+    "${wt_args[@]}" \
+    "${run_args[@]}" \
+    "${task_args[@]}" \
+    --agent "$AGENT" \
+    --model "$MODEL" \
+    --effort "$EFFORT" \
+    --task-title "$TITLE" \
+    --json 2>&1
+)"
+rc=$?
+printf '## orca-worker %s\n' "$run_id" >>"$STATE/${run_id}.log"
+printf 'agent=%s model=%s effort=%s run=%s\n%s\n' "$AGENT" "$MODEL" "$EFFORT" "${RUN:-<new>}" "$out" >>"$STATE/${run_id}.log"
+
+if [ "$rc" -ne 0 ]; then
+  # Orca 的失败回执里带 failedStage。把它亮出来，比让主控看整段 JSON 再猜便宜得多。
+  # 按官方要求：不重试、不换 ID，先照着回执里给的下一步做。
+  stage="$(printf '%s' "$out" | jq -r '.result.failedStage // .error.code // empty' 2>/dev/null)"
+  printf 'orca-worker: worker-start 失败（exit %s%s）。\n' "$rc" "${stage:+，阶段 $stage}" >&2
+  printf '原因：%s\n' "$(ak_orca_error "$out")" >&2
+  printf '不要重试，先看上面的回执或日志：%s\n' "$STATE/${run_id}.log" >&2
+  exit 2
+fi
+
+if [ "$RAW" -eq 1 ]; then
+  printf '%s\n' "$out"
+  exit 0
+fi
+
+dispatch="$(printf '%s' "$out" | jq -r '.result.dispatchId // empty' 2>/dev/null)"
+task="$(printf '%s' "$out" | jq -r '.result.taskId // empty' 2>/dev/null)"
+ws="$(printf '%s' "$out" | jq -r '.result.workspace // empty' 2>/dev/null)"
+got_run="$(printf '%s' "$out" | jq -r '.result.runId // empty' 2>/dev/null)"
+next_hint="$(printf '%s' "$out" | jq -r '.result.next // empty' 2>/dev/null)"
+kept="$(printf '%s' "$out" | jq -r '.result.keptOpen // false' 2>/dev/null)"
+
+# 回执实际给的 Run 才算数。请求里没带 --run 时是 Orca 建的这个；
+# 带上 --run 时若它返回了别的 ID，说明我们记错了，以回执为准。
+if [ -n "$got_run" ]; then
+  RUN="$got_run"
+  printf '%s\n' "$got_run" >"$run_file"
+fi
+
+# --retry-of 起出来的 worker 手里没有 spec（--task 与 spec 互斥）。
+# 它的 Task 上挂着上一轮的 spec，但「这一轮只补什么」得现在告诉它，
+# 否则它会从头重跑一遍 —— 那正是续跑最贵的失败模式。
+sent_followup=0
+if [ -n "$RETRY_OF" ] && [ "$NO_BRIEF" -eq 0 ] && [ -s "$brief" ]; then
+  if timeout 120 "$ORCA" orchestration send \
+      --to "dispatch:$dispatch" \
+      --subject "续跑说明（重派自 $RETRY_OF）" \
+      --body-file "$brief" \
+      --json >/dev/null 2>&1; then
+    sent_followup=1
+  else
+    printf 'orca-worker: 续跑说明没送进去（worker 已起来，但它看不到这一轮的简报）。\n' >&2
+    printf '  手动补发：orca-worker --resume %s "<续跑说明>"\n' "${dispatch:-<dispatch_id>}" >&2
+  fi
+fi
+
+printf '\n=== 已派给 Orca worker ===\n'
+printf 'agent ：%s（%s，%s）%s\n' "$AGENT" "$MODEL" "$EFFORT" \
+  "$([ "$HARD" -eq 1 ] && printf '  ← 攻坚档，重要问题升档' || true)"
+printf '任务 ：%s\n' "$TITLE"
+printf '工作树：%s\n' "${ws:-（见面板）}"
+printf 'Run  ：%s\n' "${RUN:-（回执没给）}"
+printf 'dispatch：%s\n' "${dispatch:-（见输出）}"
+[ -n "$task" ] && printf 'task：%s\n' "$task"
+[ "$kept" = "true" ] && printf '会话：保留（跑完不自动关，用户可以直接接着聊）\n'
+[ -n "$RETRY_OF" ] && printf '重派：%s → %s%s\n' "$RETRY_OF" "${dispatch:-（见输出）}" \
+  "$([ "$sent_followup" -eq 1 ] && printf '（续跑说明已送达）' || printf '（续跑说明未送达，需手动补发）')"
+printf '\nOrca 会在它完成时唤醒你；不要轮询。要看全局：orca-status\n'
+printf '追加：orca-worker --resume %s "<追加>"\n' "${dispatch:-<dispatch_id>}"
+printf '读取：orca-worker --read %s\n' "${dispatch:-<dispatch_id>}"
+[ -n "$next_hint" ] && printf '回执提示：%s\n' "$next_hint"
+[ "$NO_BRIEF" -eq 0 ] && printf '简报：%s\n' "$brief"

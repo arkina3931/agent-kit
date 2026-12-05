@@ -315,14 +315,48 @@ codex-worker --resume <threadId> <工作树> "<同样内容>"
 
 ## pstack 与工具
 
-- 大改动按 `/pstack:poteto-mode` 的剧本走（`bug-fix` / `feature` / `refactoring` / `investigation` / `shipping`）。
-  剧本文件在 `~/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/poteto-mode/playbooks/`。
-- 关键几招：改动前先算爆炸半径（`blast-radius`）、需求模糊先反问（`interrogate`）、
-  多方案博弈（`arena`）、交付前实测（`verify-this`）、提交前清废话代码（`deslop`）。
-- `deslop` 在 Cursor 的 `cursor-team-kit` 里，本机没装。等价做法：看 diff，删掉复述代码的注释、
-  异常的多余 try/catch、只为了绕过类型的 `any`、以及和周围风格不一致的地方。
-- Worktree 清理：`~/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/poteto-mode/scripts/worktree-audit.sh` 只读审计，
-  删除永远是人工确认的一步。
+pstack 是挂在主控身上的**方法论文本库**，不是工作流的一环。它 59 个 Skill 里 58 个带
+`disable-model-invocation: true`，只能手敲斜杠、模型不会自己触发，**选中前不进上下文**。
+所以它的成本接近零，留着无妨 —— 但要分清哪几个能用、哪几个会坏事。
+
+### 能用：方法论与判据
+
+| 什么时候 | 用什么 |
+|---|---|
+| 改一处不信任的小 diff，想知道会炸到哪 | `blast-radius` |
+| 交付前要说「做完了」，得对着真实产物核实 | `principle-prove-it-works` |
+| 需求已经清楚、要对现有改动做对抗性验证 | `interrogate` |
+| 提交前清掉文字里的 AI 腔（复述式注释、绕圈子的措辞） | `unslop` |
+| 改之前先删死代码、冗余校验器、残留桩 | `principle-subtract-before-you-add` |
+| 代码难追踪、想知道为什么读着累 | `principle-minimize-reader-load` |
+| Worktree 清理 | `~/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/poteto-mode/scripts/worktree-audit.sh`（只读审计，删除永远人工确认） |
+
+大改动另可按 `/pstack:poteto-mode` 走（`bug-fix` / `feature` / `refactoring` / `investigation` / `shipping`），
+剧本在 `~/.claude/plugins/cache/cursor-plugins/pstack/0.15.48/skills/poteto-mode/playbooks/`。
+
+### 不能用：会和 Orca 抢调度
+
+**在 Orca 会话里禁止 `arena` 和 `swarm`。** 它们自带调度器：自己 spawn 子代理、自己开
+worktree、自己管分支与合并。这和「并行的单位是 Run」直接冲突 —— 两个调度层同时写工作树，
+Task 列表、依赖和决策门就都不作数了。
+
+它们还有个坏的默认值：要读 `~/.cursor/rules/pstack-models.mdc` 取型号与裁判池，
+**本机没有这个文件**，于是静默回落到它自己写死的默认型号 —— 那些型号不在 `models.env` 里，
+等于绕开唯一的真相来源。
+
+要并行、要依赖顺序，用 `orca-fanout`；要多方案对比，先 `agy-ask` 独立出一版再合成。
+`poteto-mode` 的 Subagents 一节同理，不要照着它 spawn。
+
+`no-comments` 也会 spawn `comment-sicko`，但它只读代码、产出意见，不碰工作树和分支，
+可以当只读会诊用；真要动手改注释仍回派给 worker。
+
+### 对不上的地方，按规则照做
+
+pstack 自己的文本有过时处，别跟着它走：它的 `poteto-mode` 里写着「提交前跑 `/deslop`
+（来自 `cursor-team-kit`）」，而那个插件本机没装。清理代码里的废话按下面的等价做法自己看 diff：
+删掉复述代码的注释、异常的多余 try/catch、只为了绕过类型的 `any`、以及和周围风格不一致的地方。
+`unslop` 管的是文字不是代码，别拿它当 `deslop` 用。
+
 - 本文件按**仓库**生效：`project-init` 把它写进目标仓库的 `CLAUDE.md` 标记块，
   子工作树经 `.worktreeinclude` 继承。全局 `~/.claude/` 下没有本套件的东西，
   Orca 里没绑定目录的 Bot 不会加载它。同目录还有 Codex 的 `CODEX.md` 和 Gemini 的 `GEMINI.md`，

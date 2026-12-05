@@ -213,7 +213,15 @@ if command -v claude >/dev/null 2>&1; then
   en="$(claude plugin list --json 2>/dev/null | jq -r '.[]? | select(.id|test("^pstack@")) | .enabled' | head -1)"
   if [ -n "$p" ] && [ -d "$p" ]; then
     if [ "$en" = "true" ]; then
-      pass "pstack → $p"
+      # 手动/自动的比例决定 pstack 的真实成本：带 disable-model-invocation 的
+      # 选中前不进上下文（官方文档：description not in context），只有自动触发那些才常驻。
+      pk_total=0; pk_manual=0
+      for f in "$p"/skills/*/SKILL.md; do
+        [ -f "$f" ] || continue
+        pk_total=$((pk_total+1))
+        grep -q '^disable-model-invocation:[[:space:]]*true' "$f" 2>/dev/null && pk_manual=$((pk_manual+1))
+      done
+      pass "pstack → $p（$pk_manual/$pk_total 手动触发，不占常驻上下文）"
     else
       warn "pstack 已安装但未启用（$p）：路由块里的 pstack 剧本暂时不生效"
     fi

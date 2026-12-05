@@ -14,6 +14,33 @@
 只读顾问态（`agy-ask`）用 `--disable-slash-commands` 禁止 Skill 展开与斜杠命令，
 但元信息仍在上下文里，不是零成本。
 
+### 两条路：`npx skills add` 或手工复制
+
+`npx skills add` 会跑 skills.sh 的 Snyk 审计并在安装前把风险打出来，比手工复制多一层检查，
+但**它的 `-a` 目标目录和本套件的目录不是一回事**（见下），所以装完往往还要搬一次。
+手工复制快，但审计得自己看。两条路的共同前提：
+
+- **先打开 SKILL.md 读一遍再装。** 确认里面没有自动建分支、合并、删用户文件、
+  写目录外文件、自动装依赖的指令。审计报 CRITICAL 的一律不装。
+- **Node ≥ 22.20。** `skills` CLI 从 1.6.0 起硬要求这个版本，低于它连 `--help` 都跑不起来
+  （`fs/promises` 没有 `glob` 导出）。
+
+### `-a` 指向的目录与本套件的目录不一致
+
+`npx skills add -a <agent> -g` 写到哪，是从 CLI 的 agent 注册表里读出来的，和本套件用的目录不同：
+
+| `-a` | CLI 全局目录 | 本套件实际读的目录 | 结果 |
+|---|---|---|---|
+| `claude-code` | `~/.claude/skills` | 同左 | ✅ 一致 |
+| `codex` | `~/.agents/skills`（**共享目录**） | `~/.codex/skills` | ⚠️ 装完要搬，否则 AGY 也会看到 |
+| `antigravity` / `antigravity-cli` | `~/.gemini/antigravity/skills` | `~/.gemini/config/skills` | ❌ `agy` 完全看不到 |
+
+`~/.agents/skills` 是 AGY 和 Codex 共用的加载路径（`probe` 把两边合并去重统计）。
+后端类 Skill 装到那里等于让前端 worker 也加载后端架构规范，所以装完要 `mv` 到 `~/.codex/skills/`。
+
+`antigravity` 那条更要注意：目录根本不存在，装完不报错但 `agy` 读不到，只能手工复制到
+`~/.gemini/config/skills/`。
+
 ### AGY（前端实现 + 只读军师）
 
 ```bash
@@ -28,8 +55,17 @@ cp -a "$TMP/vercel/skills/react-best-practices" "$HOME/.gemini/config/skills/ver
 cp -a "$TMP/vercel/skills/web-design-guidelines" "$HOME/.gemini/config/skills/"
 ```
 
-- 先打开 SKILL.md 读一遍再复制。装之前确认里面没有自动建分支、合并、写目录外文件、
-  自动装依赖的指令。
+交互手感与微交互动画加一个 `emil-design-eng`（`emilkowalski/skills`，作者是 Sonner / Vaul 的作者）：
+
+```bash
+TMP="$(mktemp -d)"; cd "$TMP"
+npx skills add https://github.com/emilkowalski/skills --skill emil-design-eng -a claude-code -y
+cp -a "$TMP/.claude/skills/emil-design-eng" "$HOME/.gemini/config/skills/"
+```
+
+先装到临时目录再复制，是为了绕开 `-a antigravity` 那个错位的目录。这个 Skill 是单个 28 KB
+的 SKILL.md，无脚本、无外部依赖、没有 `disable-model-invocation`，所以它能被模型自动触发。
+
 - React 项目装 `vercel-react-best-practices`；Vue 项目换成对应的 Vue 规范，不要留 React 版。
 - 可选：`vercel-composition-patterns`（组件布尔 props 爆炸）、`webapp-testing`（Playwright 实测）。
 
@@ -47,6 +83,30 @@ done
 
 本机 Codex 的插件缓存里也有一份同样的目录（`~/.codex/.tmp/plugins/plugins/superpowers/skills/`），
 不想联网时可以从那里复制，内容以缓存版本为准。
+
+架构防退化再补一个 `codebase-design`（深模块 / 接口深度 / seam 的共同词汇表）：
+
+```bash
+TMP="$(mktemp -d)"; cd "$TMP"
+npx skills add https://github.com/mattpocock/skills --skill codebase-design -a codex -y
+mv "$HOME/.agents/skills/codebase-design" "$HOME/.codex/skills/"
+```
+
+**装完必须 `mv`。** `-a codex` 写的是 `~/.agents/skills`（AGY 与 Codex 的共享路径），
+后端架构规范装在那里会被前端 worker 一起加载。搬完之后 `~/.agents/skills` 只留
+`orchestration` 这类三端通用的东西。
+
+#### 明确不装的 mattpocock 条目
+
+| Skill | 为什么不装 |
+|---|---|
+| `resolving-merge-conflicts` | **已归档**。v1.3.0 起从插件移除，仓库里只剩 `docs/engineering/` 下的说明页，开头写「Nothing replaces it」。skills.sh 上的 55 万安装是历史存量，装不到东西。冲突交给 Codex，按 `rules/CLAUDE.md` 派活。 |
+| `domain-modeling` | Snyk 判 **CRITICAL**：`ADR-FORMAT.md` 指示 agent「delete the old ADR」「delete any ADR that fails the bar」，**不询问用户**。与本套件「删除不可逆数据先请用户批准」直接冲突。 |
+| `grilling` / `grill-me` / `grill-with-docs` | `grilling` 被判 MEDIUM（W011 第三方内容暴露），且 `grill-me` 与 `grill-with-docs` 的正文只有一行 `Call the Skill tool with "grilling".`，**装它们而不装 `grilling` 等于装死指针**，装 `grilling` 又要接受那条审计结论。需求对齐改用 `agy-ask` 反问 + `codex-worker --readonly` 对抗性评估，那是现成且有沙箱的通道。 |
+| `improve-codebase-architecture` | 5.9 KB 的编排壳，正文要求 `xdg-open` 起浏览器写 HTML 报告、spawn 子代理，还依赖上面那个 `domain-modeling` 和 `grilling`。深模块的词汇表已经由 `codebase-design` 提供，不需要这层壳。 |
+| `handoff` / `claude-handoff` | `claude-handoff` 会 `claude --bg` 起后台 agent，与 Orca 的 worker 托管抢活。跨窗口交接用 Orca 的 `orca-worker --resume` / `--read`。 |
+| `git-guardrails-claude-code` | 拦 `git push` / `reset --hard` / `clean -f` / `branch -D`，而 `rules/CLAUDE.md` 明写「提交推送由主控做」。装上主控自己推不上去。且它写 `~/.claude/settings.json`，与本套件「规则按仓库注入」相反。 |
+| `code-review` | 双轴并行子代理，依赖 issue tracker 和 `/setup-matt-pocock-skills`。与 `codex-review` 的 BLOCKER/NIT 两级 + 两轮上限 + 敏感路径升档是两套判据，同时装着会出两份互不相通的结论，并把刹车绕开。 |
 
 许可：`frontend-design` 是 Apache-2.0；`superpowers` 是 MIT；
 Vercel 的 React 与 composition 两个 Skill 在 frontmatter 里标明 MIT。
@@ -69,3 +129,17 @@ probe
 「Skill 可见性」一节会统计三端数量并列出风险名单。它只报警告，不判失败：
 装什么最终由人拍板，但主控侧超过 3 个、出现编码/Git 类，或 Codex 出现 Git 流程类，
 都该回头看一眼。
+
+装完还要自己确认一遍**落到哪个目录**，因为 `npx skills add -a` 的路径可能和本套件不一致：
+
+```bash
+ls -1 ~/.codex/skills/ ~/.gemini/config/skills/ ~/.agents/skills/ ~/.claude/skills/
+```
+
+`~/.agents/skills` 只该放三端通用的东西（`orchestration` 这类）。出现后端或前端专属的
+Skill，说明 `-a codex` 装到了共享目录，要 `mv` 回各自的家。
+
+**查榜单不等于装榜单。** LinklyAI 的 `best-100` 是 skills.sh + ClawHub + 腾讯 SkillHub 的跨平台
+合并榜（实测 100 条里 ClawHub 37、腾讯 38、skills.sh 只有 25），前排混着视频生成、营销自动化
+和平台商业套件；`social-buzz` 又偏向讨论热度。按「它解决什么痛点」挑，不按名次挑。
+榜单地址：`https://raw.githubusercontent.com/LinklyAI/best-skills/main/data/latest/rankings/<list>.csv`。

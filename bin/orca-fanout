@@ -72,23 +72,24 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "${EXAMPLE:-0}" -eq 1 ]; then
-  cat <<'EOF'
-[run]
-objective = "实现结算页前后端"
-base-branch = "origin/main"
-
-[task.backend]
-title = "结算接口"
-slot = "worker"
-spec = "backend.md"
-deps = []
-
-[task.frontend]
-title = "结算页 UI"
-slot = "frontend"
-spec = "frontend.md"
-deps = ["backend"]
-EOF
+  # 不用 heredoc：Orca 的 skill 明令禁止（<< 在某些 shell 里会挂住），
+  # 这里改用 printf 逐行打，行为一样但不会阻塞。
+  printf '%s\n' \
+    '[run]' \
+    'objective = "实现结算页前后端"' \
+    'base-branch = "origin/main"' \
+    '' \
+    '[task.backend]' \
+    'title = "结算接口"' \
+    'slot = "worker"' \
+    'spec = "backend.md"' \
+    'deps = []' \
+    '' \
+    '[task.frontend]' \
+    'title = "结算页 UI"' \
+    'slot = "frontend"' \
+    'spec = "frontend.md"' \
+    'deps = ["backend"]'
   exit 0
 fi
 
@@ -105,7 +106,11 @@ ORCA="$(ak_orca_bin)" || die "找不到 orca / orca-ide。这是 Orca 会话内�
 command -v jq >/dev/null 2>&1 || die "找不到 jq"
 ak_orca_ready || die "Orca runtime 不可达。先启动 Orca。"
 
-orca_json() { timeout 120 "$ORCA" "$@" --json 2>&1; }
+# 统一带 --environment local：只要 shell 里设了 ORCA_ENVIRONMENT 或配对码，
+# 不带这个参数的 orchestration 命令可能落到别的 Orca 上 —— 建的 Task 和起的
+# worker 就不在同一个地方，事后完全对不上。skill 要求所有 run/task/worker
+# 命令都显式钉在本机。
+orca_json() { timeout 120 "$ORCA" "$@" --environment local --json 2>&1; }
 
 # ---- 解析计划文件 ----------------------------------------------------------
 # 不用 TOML 库：这里只需要 `[section]` 加 `key = value` 两层，

@@ -47,7 +47,11 @@ ORCA="$(ak_orca_bin)" || die "找不到 orca / orca-ide
 command -v jq >/dev/null 2>&1 || die "找不到 jq"
 ak_orca_ready || die "Orca runtime 不可达。先启动 Orca。"
 
-orca_json() { timeout 45 "$ORCA" "$@" --json 2>&1; }
+# 统一带 --environment local：只要 shell 里设了 ORCA_ENVIRONMENT 或配对码，
+# 不带这个参数的 orchestration 命令可能落到别的 Orca 上 —— 建的 Task 和起的
+# worker 就不在同一个地方，事后完全对不上。skill 要求所有 run/task/worker
+# 命令都显式钉在本机。
+orca_json() { timeout 45 "$ORCA" "$@" --environment local --json 2>&1; }
 
 if [ "$ALL" -eq 1 ]; then
   raw="$(orca_json orchestration run-list --limit 40)" || { printf '%s\n' "$raw" >&2; die "run-list 调用失败"; }
@@ -163,7 +167,11 @@ if [ "${n_gates:-0}" -gt 0 ]; then
 fi
 
 if [ "$MAIL" -eq 1 ]; then
-  mail_raw="$(orca_json orchestration check --types worker_done,escalation,decision_gate,question 2>/dev/null || true)"
+  # --peek 是必须的，不是可选。check 的默认语义是「取走并标记已处理」，
+  # 不带 --peek 就会把未读消息消费掉 —— 而 Orca 一旦认为消息已被处理，
+  # 就不会再唤醒主控。一条 escalation 被这里悄悄吃掉，等于任务永远卡住。
+  # skill 也明说了：不要跑那种「plain check」的脚本，用 --peek 看就好。
+  mail_raw="$(orca_json orchestration check --peek --types worker_done,escalation,decision_gate,question 2>/dev/null || true)"
   if printf '%s' "$mail_raw" | jq -e '.ok == true' >/dev/null 2>&1; then
     n_mail="$(printf '%s' "$mail_raw" | jq -r '[(.result.messages // [])[]?] | length' 2>/dev/null)"
     if [ "${n_mail:-0}" -gt 0 ]; then

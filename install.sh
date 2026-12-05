@@ -94,6 +94,11 @@ link_into "$KIT/skills/contract-handoff" "$HOME/.claude/skills/contract-handoff"
 link_into "$KIT/skills/contract-handoff" "$HOME/.gemini/config/skills/contract-handoff"
 link_into "$KIT/skills/contract-handoff" "${CODEX_HOME:-$HOME/.codex}/skills/contract-handoff"
 
+# grill-local：动工前逐轮拷问需求，收尾产出交给 contract-handoff 的决策清单。
+# 只装主控 —— 它要跟用户来回对话，而 worker 的规矩是 ask 完就结束本轮，装过去会打架。
+# 带 disable-model-invocation，只能人手动触发，不常驻自动触发。
+link_into "$KIT/skills/grill-local" "$HOME/.claude/skills/grill-local"
+
 say ""
 say "== 3. PATH =="
 line='export PATH="$HOME/.agent-kit/bin:$PATH"'

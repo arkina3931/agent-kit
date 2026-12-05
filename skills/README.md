@@ -5,8 +5,16 @@
 | 目录 | 装到哪 | 作用 |
 |---|---|---|
 | `contract-handoff/` | Claude、Gemini、Codex 三端 | 前后端并行前冻结接口契约的模板 |
+| `grill-local/` | Claude 一端 | 动工前逐轮拷问需求，收尾产出可直接交给 `contract-handoff` 的决策清单 |
 
-`install.sh` 会把 `contract-handoff` 软链到三端的 skills 目录，源码只有这一份。
+`install.sh` 会把它们软链出去，源码只有这一份。
+
+`grill-local` 只装主控：它要跟用户来回对话，而 worker 的规矩是「`ask` 完就结束本轮」，
+装到 Codex 上会直接打架。它带 `disable-model-invocation: true`，只能手动触发。
+
+它是 `mattpocock` 的 `grilling` 的本地变体：把原版「dispatch sub-agent 去 filesystem 找事实」
+换成走 `agy-ask --recon`，既接进现有侦察链路，也不引入那条第三方内容暴露的审计告警。
+原版 `grilling` / `grill-me` / `grill-with-docs` 因此都不装（见下方不装名单）。
 
 ## 第三方 Skill 装法
 
@@ -102,7 +110,7 @@ mv "$HOME/.agents/skills/codebase-design" "$HOME/.codex/skills/"
 |---|---|
 | `resolving-merge-conflicts` | **已归档**。v1.3.0 起从插件移除，仓库里只剩 `docs/engineering/` 下的说明页，开头写「Nothing replaces it」。skills.sh 上的 55 万安装是历史存量，装不到东西。冲突交给 Codex，按 `rules/CLAUDE.md` 派活。 |
 | `domain-modeling` | Snyk 判 **CRITICAL**：`ADR-FORMAT.md` 指示 agent「delete the old ADR」「delete any ADR that fails the bar」，**不询问用户**。与本套件「删除不可逆数据先请用户批准」直接冲突。 |
-| `grilling` / `grill-me` / `grill-with-docs` | `grilling` 被判 MEDIUM（W011 第三方内容暴露），且 `grill-me` 与 `grill-with-docs` 的正文只有一行 `Call the Skill tool with "grilling".`，**装它们而不装 `grilling` 等于装死指针**，装 `grilling` 又要接受那条审计结论。需求对齐改用 `agy-ask` 反问 + `codex-worker --readonly` 对抗性评估，那是现成且有沙箱的通道。 |
+| `grilling` / `grill-me` / `grill-with-docs` | **位置不对，不是风险高。** `grilling` 全文 31 行无网络无删除指令，W011 只是对第 28 行「dispatch a sub-agent 去 filesystem 找事实」的通用静态告警。真问题是它要求「逐轮提问、等用户回答、确认后才动工」，而 `rules/CODEX.md` 规定 worker 必须「不轮询、不等待，`ask` 完结束本轮」—— 装到 Codex 会直接打架。同时 `grill-me` / `grill-with-docs` 正文只有一行 `Call the Skill tool with "grilling".`，**装它们而不装 `grilling` 等于装死指针**。需求对齐改由本套件的 `grill-local` 承担（只装主控）。 |
 | `improve-codebase-architecture` | 5.9 KB 的编排壳，正文要求 `xdg-open` 起浏览器写 HTML 报告、spawn 子代理，还依赖上面那个 `domain-modeling` 和 `grilling`。深模块的词汇表已经由 `codebase-design` 提供，不需要这层壳。 |
 | `handoff` / `claude-handoff` | `claude-handoff` 会 `claude --bg` 起后台 agent，与 Orca 的 worker 托管抢活。跨窗口交接用 Orca 的 `orca-worker --resume` / `--read`。 |
 | `git-guardrails-claude-code` | 拦 `git push` / `reset --hard` / `clean -f` / `branch -D`，而 `rules/CLAUDE.md` 明写「提交推送由主控做」。装上主控自己推不上去。且它写 `~/.claude/settings.json`，与本套件「规则按仓库注入」相反。 |
@@ -126,9 +134,20 @@ Vercel 的 React 与 composition 两个 Skill 在 frontmatter 里标明 MIT。
 probe
 ```
 
-「Skill 可见性」一节会统计三端数量并列出风险名单。它只报警告，不判失败：
-装什么最终由人拍板，但主控侧超过 3 个、出现编码/Git 类，或 Codex 出现 Git 流程类，
-都该回头看一眼。
+「Skill 可见性」一节会统计三端数量并列出风险名单。它只报警告，不判失败。
+
+计数分成两类，形如 `claude=4(+1 manual)`：
+
+| 类别 | 判据 | 成本 | 阈值 |
+|---|---|---|---|
+| 自动触发类 | frontmatter 里**没有** `disable-model-invocation: true` | 元信息常驻上下文，每轮都在花 Token | 主控超过 **3** 个就 warn |
+| 手动触发类（`+N manual`） | 有 `disable-model-invocation: true` | 只有你敲斜杠时才发生 | 不设阈值 |
+
+这个区分是必须的：手动类模型不会自己触发，多放几个不改变日常成本，用总数去卡阈值
+会把「想用的时候才用」的 Skill 误判成常驻负担。`grill-local`、`contract-handoff`
+这类就是手动类。
+
+主控出现编码 / Git 类，或 Codex 出现 Git 流程类，仍然是风险名单，该回头看一眼。
 
 装完还要自己确认一遍**落到哪个目录**，因为 `npx skills add -a` 的路径可能和本套件不一致：
 

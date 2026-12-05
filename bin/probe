@@ -251,6 +251,9 @@ list_skills() {
 count_skills() {
   if [ -z "$1" ]; then echo 0; else printf '%s\n' "$1" | wc -l | tr -d ' '; fi
 }
+# 手动触发类 Skill：frontmatter 带 disable-model-invocation: true。
+# 这类只能人敲斜杠，模型不会自己触发，所以它的成本只发生在你主动用的时候，
+# 和「每轮都在烧 Token 的自动触发类」不是一回事。计数时分开报，阈值只管自动触发类。
 claude_skills="$(list_skills "$HOME/.claude/skills")"
 # AGY 与 Codex 除了各自的 skills 目录，还会加载共享的 ~/.agents/skills；
 # 合并去重，同名只算一次。Claude 只认 ~/.claude/skills（共享项由 Orca 软链过去）。
@@ -266,11 +269,38 @@ codex_skills="$(
     list_skills "$HOME/.agents/skills"
   } | sort -u
 )"
+# 三端里手动类 Skill 各是哪些。
+# 注意 AGY 与 Codex 合并了共享目录，同名可能来自两处，两处都查一遍。
+manual_in() {
+  local names="$1"; shift
+  local d n out=""
+  for d in "$@"; do
+    [ -d "$d" ] || continue
+    out="$out$(printf '%s\n' "$names" | while IFS= read -r n; do
+      [ -n "$n" ] || continue
+      if [ -f "$d/$n/SKILL.md" ] && grep -q '^disable-model-invocation:[[:space:]]*true' "$d/$n/SKILL.md" 2>/dev/null; then
+        printf '%s\n' "$n"
+      fi
+    done)"
+  done
+  printf '%s' "$out" | sort -u
+}
+claude_manual="$(manual_in "$claude_skills" "$HOME/.claude/skills")"
+gemini_manual="$(manual_in "$gemini_skills" "$HOME/.gemini/config/skills" "$HOME/.agents/skills")"
+codex_manual="$(manual_in "$codex_skills" "$ETC/skills" "$HOME/.agents/skills")"
+# 自动触发类 = 总数 − 手动类。阈值只卡这一部分。
+claude_auto=$(( $(count_skills "$claude_skills") - $(count_skills "$claude_manual") ))
+fmt_count() {
+  local total="$1" manual="$2"
+  if [ "$manual" -gt 0 ]; then printf '%s(+%s manual)' "$total" "$manual"; else printf '%s' "$total"; fi
+}
 printf '  info  claude=%s  gemini=%s  codex=%s\n' \
-  "$(count_skills "$claude_skills")" "$(count_skills "$gemini_skills")" "$(count_skills "$codex_skills")"
+  "$(fmt_count "$(count_skills "$claude_skills")" "$(count_skills "$claude_manual")")" \
+  "$(fmt_count "$(count_skills "$gemini_skills")" "$(count_skills "$gemini_manual")")" \
+  "$(fmt_count "$(count_skills "$codex_skills")" "$(count_skills "$codex_manual")")"
 
-if [ "$(count_skills "$claude_skills")" -gt 3 ]; then
-  warn "claude 装了 $(count_skills "$claude_skills") 个 Skill：元信息常驻上下文，主控按 Token 计费，建议只留调度类"
+if [ "$claude_auto" -gt 3 ]; then
+  warn "claude 有 $claude_auto 个自动触发类 Skill（手动类不计）：元信息常驻上下文，主控按 Token 计费，建议只留调度类"
 fi
 claude_risky="$(printf '%s\n' "$claude_skills" | grep -Ei 'frontend-design|react|vue|next|tailwind|webapp-testing|playwright|test-driven|using-git-worktrees|finishing-a-development-branch|executing-plans|subagent-driven|using-superpowers' || true)"
 [ -n "$claude_risky" ] && warn "claude 装了编码/Git 类 Skill，会诱导主控自己动手或私建工作树：$(printf '%s ' $claude_risky)"

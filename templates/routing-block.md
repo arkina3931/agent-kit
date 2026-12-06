@@ -1,4 +1,4 @@
-<!-- agent-kit:start version=0.6.0-skills pstack=present -->
+<!-- agent-kit:start version=0.6.0-skills -->
 ## Model routing
 
 主线程的模型是**总控**：拆需求、做决定、验收、给用户汇报。其余派出去。
@@ -142,39 +142,8 @@ orca-worker --run <run_id> --task <task_id> "<任务>"
 
 每一轮都是带完整简报和最新论点的全新委派。辩论期间谁都不改代码。
 
-### pstack
-
-pstack 是本机 Claude Code 的插件 `pstack@cursor-plugins`，装在 user 范围。
-真实安装路径跑 `probe` 看，或用 `claude plugin list --json` 查。
-
-| pstack 角色 | 这里对应 |
-|---|---|
-| `feature, refactoring`, `bug-fix` | 纯前端 → 前端槽位（Antigravity）；其余 → 攻坚槽位（Codex） |
-| `perf-issue`, `hillclimb` | 攻坚槽位 |
-| `swarm workers`, 验证 | 按目录分：前端部分归前端槽位，其余归攻坚槽位 |
-| `judgment and prose` | 总控，主线程 |
-| `arena runners` | 各派一席：Gemini、Codex、另一个 Codex |
-| `arena cross-judge pool` | 方案对抗槽位 |
-| `interrogate reviewers` | 合并前审查那套阵容 |
-
-规矩：
-
-- 升级路径按本文件走，不按 pstack 走。
-- Claude 席位用原生 `Agent`。`pstack:poteto-agent` 的文件里写的是 Cursor model id，
-  必须显式传 `model` 覆盖，并把 poteto-mode 的 `SKILL.md` 绝对路径放进简报。
-- 每个 pstack worker 都用下面这段开场，否则 `worker.md` 会让它自己提交并开 PR。
-- 新功能的 `architect` 步骤由上面那轮辩论承担，不再额外跑 `arena`。
+- 新功能的架构设计由上一步那轮辩论承担，不另开一套并行方案池。
 - Git：用户让提交才提交。标题 `type(scope): subject`。PR 正文 40 行以内，
   标题用 `Why` / `What changed` / `Scope` / `Tradeoffs` / `Blast Radius` / `Verification`，空的删掉。
-- `cursor-team-kit` 没装。用仓库自己的检查命令，没有就手工跑测试。
 
-worker 开场：
-
-```text
-先读 <pstack根>/skills/poteto-mode/worker.md。
-AGENTS.md 的 "Model routing" 覆盖 worker.md 和 pstack 剧本：除非本简报写明，不提交、不推送、不开 PR。
-poteto-mode SKILL.md: <pstack根>/skills/poteto-mode/SKILL.md
-目标：<goal>
-任务：<能改什么、什么算做完>
-```
 <!-- agent-kit:end -->

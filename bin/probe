@@ -208,25 +208,13 @@ else
   printf '%s\n' "$leaked" | sed 's/^/          /'
 fi
 
+# pstack 已从本套件的工作流里移除：它自带调度器，会和 Orca 抢工作树，
+# 且规则里不再有任何 pstack 调用路径。这里只在它被重新装上时提醒一句，
+# 因为装了就会重新暴露 arena / swarm 这类会抢调度的入口。
 if command -v claude >/dev/null 2>&1; then
-  p="$(claude plugin list --json 2>/dev/null | jq -r '.[]? | select(.id|test("^pstack@")) | .installPath' | head -1)"
-  en="$(claude plugin list --json 2>/dev/null | jq -r '.[]? | select(.id|test("^pstack@")) | .enabled' | head -1)"
-  if [ -n "$p" ] && [ -d "$p" ]; then
-    if [ "$en" = "true" ]; then
-      # 手动/自动的比例决定 pstack 的真实成本：带 disable-model-invocation 的
-      # 选中前不进上下文（官方文档：description not in context），只有自动触发那些才常驻。
-      pk_total=0; pk_manual=0
-      for f in "$p"/skills/*/SKILL.md; do
-        [ -f "$f" ] || continue
-        pk_total=$((pk_total+1))
-        grep -q '^disable-model-invocation:[[:space:]]*true' "$f" 2>/dev/null && pk_manual=$((pk_manual+1))
-      done
-      pass "pstack → $p（$pk_manual/$pk_total 手动触发，不占常驻上下文）"
-    else
-      warn "pstack 已安装但未启用（$p）：路由块里的 pstack 剧本暂时不生效"
-    fi
-  else
-    warn "pstack 未安装"
+  pk_path="$(claude plugin list --json 2>/dev/null | jq -r '.[]? | select(.id|test("^pstack@")) | .installPath' | head -1)"
+  if [ -n "$pk_path" ] && [ -d "$pk_path" ]; then
+    warn "pstack 仍在（$pk_path）：本套件已不依赖它，它的 arena / swarm 会和 Orca 抢调度"
   fi
 fi
 

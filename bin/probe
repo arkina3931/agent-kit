@@ -149,7 +149,7 @@ fi
 
 # ---- 3. 脚本与规则 -------------------------------------------------------
 head2 "派活脚本与规则"
-for s in agy-ask codex-worker orca-worker codex-review worktree-new project-init slot orca-status orca-fanout; do
+for s in agy-ask codex-worker orca-worker codex-review worktree-new project-init ccf-init slot orca-status orca-fanout; do
   if [ -x "$KIT/bin/$s" ]; then pass "$s"; else fail "$s 缺失或不可执行"; fi
 done
 [ -f "$KIT/schemas/review.json" ] && pass "review schema" || fail "review schema 缺失"

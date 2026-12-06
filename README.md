@@ -29,6 +29,7 @@
 │   ├── codex-review      合并前分级审查，最多两轮
 │   ├── worktree-new      外部终端单开工作树（Orca 会话内拒绝，交给 Orca）
 │   ├── project-init      按仓库注入四份规则（AGENTS.md / CODEX.md / GEMINI.md / CLAUDE.md）
+│   ├── ccf-init         按仓库挂载 Skill（装进 .agents/skills/，给执行层）
 │   ├── slot              把 models.env 的槽位翻译成 agent/model/effort JSON
 │   └── probe             开工前探测：Orca 状态、槽位、脚本是否齐全
 ├── rules/                规则源文件，由 project-init 注入到各仓库
@@ -456,6 +457,41 @@ config/local.yaml
 
 `~/.claude/settings.json` 里的 Orca hooks 由 Orca 自己维护；如果还有别的工具也写 hooks，
 迁移前后 `diff` 一次，确认是合并而不是覆盖。
+
+## 按仓库挂载 Skill：`ccf-init`
+
+规则管**怎么干**，Skill 管**会什么**。业务强相关的 Skill（论文复现、某个数据库栈、
+某个知识库工具）只对某个仓库有意义，装到全局等于让别的项目也背上它的元信息。
+`ccf-init` 把它装进**当前仓库**：
+
+```bash
+cd <你的仓库>
+ccf-init                    # 装默认预设 research（论文复现的两个）
+ccf-init --list             # 先看远端有哪些
+ccf-init --remove           # 只删本脚本记录过的，手写的不动
+ccf-init --dry-run          # 只看会做什么
+
+ccf-init research           # 写全也一样
+ccf-init owner/repo#skill-a,skill-b     # 指定仓库里的某几个
+ccf-init owner/repo --all               # 整仓全部（要显式 --all）
+ccf-init owner/repo --list              # 只列出，不装
+```
+
+落点由实测决定，不是推测：
+
+| 目录 | 谁读 | 何时用 |
+|---|---|---|
+| `.agents/skills/` | Codex、Antigravity | 默认。执行层的活归它们 |
+| `.claude/skills/` | Claude Code | `--claude`。主控侧，按 Token 计费，慎装 |
+
+实测确认两端都真的会加载：装完后让 `codex exec` 和 `agy -p` 列出可见 Skill，
+`repo-intake-and-plan` 与 `minimal-run-and-audit` 都出现在列表里，`agy` 还能读出正文内容。
+
+**为什么不做成全局安装。** 全局 `~/.agents/skills` 是 AGY 和 Codex 共享的，
+放进去等于让前端 worker 也背上论文复现流程；而且换项目还甩不掉。
+
+装完落盘的东西要不要进版本库，`ccf-init` 只把实况打出来，加不加 ignore 由你决定，
+理由和 `project-init` 那三份文件一样。卸载只删 `.ccf-init.state` 里记过的条目。
 
 ## 安装
 

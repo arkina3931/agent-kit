@@ -110,6 +110,20 @@ src/db/schema.ts:11  users 表：id, email, created_at
 - 跑前端类型检查和构建：`tsc --noEmit`、`npm run build`、`pnpm build` 之类，按仓库实际命令。
 - 没跑就写「未运行」，不许说「应该没问题」。
 - 有测试就一起跑；页面上能点开的，按用户的使用路径点一遍。
+- **页面要用 Orca 内嵌浏览器真的打开验，不要只看构建通过。** 本机没有图形界面，
+  但 `orca` 自带浏览器自动化，你在 Orca 会话里直接能调：
+
+  ```bash
+  orca tab create --url http://localhost:3000 --worktree path:$PWD   # 起 tab
+  orca snapshot --worktree path:$PWD        # 无障碍树 + @e1 元素引用
+  orca click --element @e3 --worktree path:$PWD
+  orca fill --element @e5 --value "测试" --worktree path:$PWD
+  orca get --what text --selector '#msg' --worktree path:$PWD
+  orca screenshot --annotate --worktree path:$PWD   # 返回路径，可读图核对
+  ```
+
+  要确认的是**渲染对不对、控制台有没有报错、点下去有没有反应**。
+  配色和间距的手感你判断不了，写进「没做 / 留给主控」让人看。
 
 ### 汇报骨架
 

@@ -318,7 +318,24 @@ codex-worker --resume <threadId> <工作树> "<同样内容>"
 - 大改动先走 `grill-local`：需求还有没定的分支时，把边界、失败态、数据形状、
   不可逆部分和验收标准逐轮问清，收尾出一份可直接派活的决策清单。
 - 交付前**对着真实产物核实**，不要凭「它编译过了」或「代码看着对」就宣称做完：
-  网页从入口点进去看渲染和地址栏，接口直接读返回，测试真的跑一遍并看退出码。
+  接口直接读返回，测试真的跑一遍并看退出码。
+- **网页验收走 Orca 内嵌浏览器，不用截图给人看。** 本机没有图形界面，但 `orca` 自带整套
+  浏览器自动化命令，三端在 Orca 会话里都能调：
+
+  ```bash
+  orca tab create --url http://localhost:3000     # 起一个 tab
+  orca snapshot                                    # 无障碍树 + @e1 元素引用
+  orca click --element @e3                         # 用 ref 点，别用坐标
+  orca fill --element @e5 --value "测试"           # 填输入
+  orca get --what text --selector '#msg'           # 读渲染结果
+  orca screenshot --format png                     # 返回路径，直接读图
+  orca screenshot --annotate                       # 打 [N] 标签，标签即 @eN
+  ```
+
+  要确认的是**渲染对不对、控制台有没有报错、点下去有没有反应、金额和文案对不对**。
+  这些都能自己验，验完再交，不要让人切过去看一眼。
+  它验不了审美（配色、间距、手感），那部分照旧交给人。
+
 - 清理代码里的废话自己看 diff：删掉复述代码的注释、异常的多余 try/catch、
   只为了绕过类型的 `any`、以及和周围风格不一致的地方。
 - Git：用户让提交才提交。标题 `type(scope): subject`。PR 正文 40 行以内，

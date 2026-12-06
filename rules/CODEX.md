@@ -42,6 +42,17 @@
 6. 接口契约和验收标准写在任务里了（按 `contract-handoff` 模板）。**不许自己改契约**。
    契约缺字段、缺错误码或空态没写，写进「没做 / 留给主控」，不要猜。你觉得契约有问题，
    照原契约实现，别自作主张换个形状。
+7. **改了接口或前端依赖的数据，自己用 Orca 内嵌浏览器读一遍真实返回。** 本机没有图形界面，
+   但 `orca` 自带浏览器自动化，你在 Orca 会话里直接能调：
+
+   ```bash
+   orca tab create --url http://localhost:3000 --worktree path:$PWD
+   orca get --what text --selector '#total' --worktree path:$PWD
+   orca snapshot --worktree path:$PWD     # 无障碍树，确认元素真的渲染出来了
+   orca screenshot --worktree path:$PWD   # 返回路径，可读图核对
+   ```
+
+   接口另可直接 `curl`，不需要浏览器。
 7. 任务里列了「要一起改的同类」，那就必须全部改掉。漏一个等于没改。
 
 ## 实验型任务：不要把数据读进上下文

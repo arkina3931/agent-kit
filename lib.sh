@@ -124,3 +124,20 @@ ak_gemini_id() {
     *) printf '%s-%s\n' "$m" "$e" ;;
   esac
 }
+
+# ---- 简报的「判定：」行 ----------------------------------------------------
+# orca-worker / codex-worker / orca-fanout 共用这一条规则，只改这里。
+# 合格 = 至少一行「判定：」后面跟着真实内容；占位符 <…> 和填充词不算。
+AK_VERDICT_HINT='判定要写一条命令加通过阈值，例如：判定：pytest -q 全过，且 python bench.py 的 p95 低于 20ms
+占位符 <…>、TODO / TBD / 待定 / 无 / 略 这类填充词不算。没有客观判据的任务别写成大目标。'
+
+ak_has_verdict() {
+  local v
+  while IFS= read -r v; do
+    v="$(sed -E 's/^[[:space:]>*-]*判定[*]{0,2}(:|：)[[:space:]]*//; s/[[:space:]]+$//' <<<"$v")"
+    case "$v" in ''|'<'*) continue ;; esac
+    grep -qiE '^(todo|tbd|tba|fixme|xxx)([^a-z0-9_]|$)|^(待定|待补|待填)|^(无|略|暂无|同上|见上|n/?a|none|-+|\.{3}|…+)[。.！!]?$' <<<"$v" && continue
+    return 0
+  done < <(grep -E '^[[:space:]>*-]*判定[*]{0,2}(:|：)' <<<"$1")
+  return 1
+}

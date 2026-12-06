@@ -128,6 +128,12 @@ if [ -n "$RESUME" ]; then
 else
   [ $# -eq 1 ] || die "用法：orca-worker [选项] \"<任务>\""
   MSG="$1"
+  # 简报必须带填好的「判定：」行，规则在 lib.sh 的 ak_has_verdict。
+  # 挂 --task 时 worker 收的是 Task 上的 spec（orca-fanout 建 Task 时已查过），这里的文字只存档，不查。
+  if [ -z "$TASK_ID" ]; then
+    ak_has_verdict "$MSG" || die "简报缺填好的「判定：」一行，拒绝派出。$AK_VERDICT_HINT
+追加消息用 --resume，不受此限。"
+  fi
 fi
 
 ak_load_models

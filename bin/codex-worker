@@ -78,6 +78,11 @@ case "$TIMEOUT" in ''|*[!0-9]*) die "--timeout 必须是整数秒" ;; esac
 [ $# -eq 2 ] || die "用法：codex-worker [选项] <工作树> \"<任务>\""
 TREE="$1"
 TASK="$2"
+# 简报必须带填好的「判定：」行，规则在 lib.sh 的 ak_has_verdict。--resume 追加和 --readonly 调研不查。
+if [ -z "$RESUME" ] && [ "$SANDBOX" != "read-only" ]; then
+  ak_has_verdict "$TASK" || die "简报缺填好的「判定：」一行，拒绝派出。$AK_VERDICT_HINT
+只读调研或咨询加 --readonly；续聊用 --resume。"
+fi
 
 [ -d "$TREE" ] || die "工作树不存在：$TREE"
 TREE="$(cd "$TREE" && pwd)"

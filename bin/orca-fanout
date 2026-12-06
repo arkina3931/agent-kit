@@ -210,6 +210,13 @@ while IFS=$'\t' read -r _ tname ttitle tslot tspec tdeps tgroup; do
   spec_path="$tspec"
   case "$spec_path" in /*) ;; *) spec_path="$PLAN_DIR/$tspec" ;; esac
   [ -f "$spec_path" ] || die "task.$tname 的 spec 文件不存在：$spec_path"
+  # 实现类槽位的 spec 必须带填好的「判定：」行，和 orca-worker 同一条规则（lib.sh 的 ak_has_verdict）。
+  # review / gemini-* 是只读顾问槽位，不查。
+  case "$tslot" in
+    worker|frontend)
+      ak_has_verdict "$(cat "$spec_path")" || die "task.$tname 的 spec 缺填好的「判定：」一行：$spec_path
+$AK_VERDICT_HINT" ;;
+  esac
   ORDER+=("$tname")
   SEEN_TITLE["$tname"]="$ttitle"
   SEEN_SLOT["$tname"]="$tslot"

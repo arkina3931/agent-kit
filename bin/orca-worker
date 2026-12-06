@@ -142,7 +142,7 @@ if [ -n "$RESUME" ]; then
   else
     {
       printf '%s\n' "$MSG"
-      printf '\n完成后必须发 worker_done 汇报；不要发进度邮件。\n'
+      printf '\n%s\n完成后必须发 worker_done 汇报；不要发进度邮件。\n' '验收：用实证证明做完了。汇报的「验证」里写跑过的命令和关键输出（测试结果、基准数字、改动前后对比）；没跑写「未运行」，不写「应该没问题」。'
     } >"$brief"
     body_args=(--body-file "$brief")
   fi
@@ -256,11 +256,11 @@ if [ -n "$TASK_ID" ]; then
   if [ "$NO_BRIEF" -eq 0 ]; then
     {
       if [ "$FRONTEND" -eq 1 ]; then
-        printf '你在模式 B：前端实现态（Orca worker）。遵守 ~/.gemini/GEMINI.md 的模式 B 边界：\n'
+        printf '你在模式 B：前端实现态（Orca worker）。遵守仓库根目录 GEMINI.md 的模式 B 边界：\n'
         printf '只改简报允许的前端目录，不碰后端，不改已冻结契约，不臆造后端字段，不引入未批准依赖。\n\n'
       fi
       printf '%s\n' "$MSG"
-      printf '\n完成任务后必须发 worker_done 汇报；不要发进度邮件。\n'
+      printf '\n%s\n完成任务后必须发 worker_done 汇报；不要发进度邮件。\n' '验收：用实证证明做完了。汇报的「验证」里写跑过的命令和关键输出（测试结果、基准数字、改动前后对比）；没跑写「未运行」，不写「应该没问题」。'
     } >"$brief"
   fi
 elif [ "$NO_BRIEF" -eq 1 ]; then
@@ -268,13 +268,13 @@ elif [ "$NO_BRIEF" -eq 1 ]; then
 else
   {
     if [ "$FRONTEND" -eq 1 ]; then
-      # Antigravity 会读到全局 GEMINI.md 里的只读顾问规则，这里必须显式声明
+      # Antigravity 会读到仓库 GEMINI.md 里的只读顾问规则，这里必须显式声明
       # 本次是「模式 B：前端实现」，否则它会犹豫是否可以写文件。
-      printf '你在模式 B：前端实现态（Orca worker）。遵守 ~/.gemini/GEMINI.md 的模式 B 边界：\n'
+      printf '你在模式 B：前端实现态（Orca worker）。遵守仓库根目录 GEMINI.md 的模式 B 边界：\n'
       printf '只改简报允许的前端目录，不碰后端，不改已冻结契约，不臆造后端字段，不引入未批准依赖。\n\n'
     fi
     printf '%s\n' "$MSG"
-    printf '\n完成任务后必须发 worker_done 汇报；不要发进度邮件。\n'
+    printf '\n%s\n完成任务后必须发 worker_done 汇报；不要发进度邮件。\n' '验收：用实证证明做完了。汇报的「验证」里写跑过的命令和关键输出（测试结果、基准数字、改动前后对比）；没跑写「未运行」，不写「应该没问题」。'
   } >"$brief"
   spec_args=(--spec-file "$brief")
 fi

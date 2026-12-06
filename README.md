@@ -2,11 +2,11 @@
 
 本机三套引擎各干各的强项，总控只跟你一个人说话。
 
-| 引擎 | 计费 | 位置 |
-| --- | --- | --- |
-| Claude Code | **按 Token 计费**（DeepSeek API） | 极薄调度器：侦察派活、跑壳命令、验收、汇报 |
-| Gemini Pro | 包月订阅（Antigravity） | 军师 + 侦察兵 + **前端实现**：扫仓库、方案发散、视觉/文案、页面与组件 |
-| ChatGPT Pro | 包月订阅（Codex CLI） | 执行层：**后端/算法/排错**，以及**全部代码的合并前审查** |
+| 引擎 | 计费 | 位置 | 短板 |
+| --- | --- | --- | --- |
+| Claude Code | **按 Token 计费**（DeepSeek API） | 极薄调度器：侦察派活、跑壳命令、验收、汇报 | 复杂架构判断、视觉审美、UX 文案；读大文件烧钱 |
+| Gemini Pro | 包月订阅（Antigravity） | 军师 + 侦察兵 + **前端实现**：扫仓库、方案发散、视觉/文案、页面与组件 | 粗心、幻觉最多，会自信地编；后端不可靠 |
+| ChatGPT Pro | 包月订阅（Codex CLI） | 执行层：**后端/算法/排错**，以及**全部代码的合并前审查** | 汇报难读、审美差 |
 
 **计费结构决定分工。** 只有主控在花钱，另外两家都是包月订阅，
 所以重上下文阅读、重推理编码全部下沉给订阅层，主控只保留最轻的调度与验收。
@@ -18,7 +18,6 @@
 ~/.agent-kit/
 ├── models.env            唯一真相来源：所有型号与思考强度都在这里
 ├── lib.sh                读配置、校验槽位、解析 Orca CLI（被 bin/ source）
-├── roles.md              角色与边界（三模型的真实强弱项、计费分工）
 ├── README.md             本文件
 ├── bin/
 │   ├── agy-ask           Gemini 只读提问（侦察 / 方案 / 文案 / 风险）
@@ -28,18 +27,21 @@
 │   ├── codex-worker      外部终端派活（codex exec，内核沙箱）
 │   ├── codex-review      合并前分级审查，最多两轮
 │   ├── worktree-new      外部终端单开工作树（Orca 会话内拒绝，交给 Orca）
-│   ├── project-init      按仓库注入四份规则（AGENTS.md / CODEX.md / GEMINI.md / CLAUDE.md）
-│   ├── ccf-init         按仓库挂载 Skill（装进 .agents/skills/，给执行层）
+│   ├── project-init      按仓库注入三份规则（AGENTS.md / GEMINI.md / CLAUDE.md）
+│   ├── ccf-init          按仓库挂载 Skill（装进 .agents/skills/，给执行层）
+│   ├── rules-lint        规则文字的机器校验（型号、标题、编号、参数），probe 会调用
 │   ├── slot              把 models.env 的槽位翻译成 agent/model/effort JSON
 │   └── probe             开工前探测：Orca 状态、槽位、脚本是否齐全
 ├── rules/                规则源文件，由 project-init 注入到各仓库
-│   ├── CLAUDE.md         主控 + 路由表
-│   ├── CODEX.md          执行与审查纪律
-│   └── GEMINI.md         军师、文案与前端实现纪律
+│   ├── CLAUDE.md         主控：路由表与调度规则（→ 仓库 CLAUDE.md）
+│   ├── CODEX.md          Codex：后端边界、实验纪律、审查分级（→ 拼进仓库 AGENTS.md）
+│   └── GEMINI.md         Antigravity：只读顾问与前端实现两种模式（→ 仓库 GEMINI.md）
 ├── skills/
-│   └── contract-handoff/ 前后端并行前的契约冻结模板（三端各一份软链）
+│   ├── contract-handoff/ 前后端并行前的契约冻结模板（三端各一份软链）
+│   └── grill-local/      动工前逐轮拷问需求（只装主控，手动触发）
 ├── schemas/review.json   审查输出的 JSON schema
-├── templates/            路由块模板（写进仓库 AGENTS.md 用）
+├── templates/            执行层通用规矩：分工、写边界、实证验收、Orca 协议、汇报骨架（拼进仓库 AGENTS.md）
+├── docs/HISTORY.md       设计取舍与踩坑经过（人看，不注入）
 └── state/                每次调用的完整日志
 ```
 
@@ -53,13 +55,13 @@
 脚本和规则文件只认能力槽位，换代时改这几行、跑一次 `probe` 就完事。
 
 ```bash
-AK_WORKER_MODEL="gpt-6.2-sol"         AK_WORKER_EFFORT="max"
-AK_HARD_MODEL="gpt-6.2-astra"         AK_HARD_EFFORT="max"
-AK_REVIEW_MODEL="gpt-6.2-sol"          AK_REVIEW_EFFORT="high"
-AK_REVIEW_CRITICAL_EFFORT="xhigh"
-AK_GEMINI_PLAN_MODEL="gemini-4-neon"   AK_GEMINI_PLAN_EFFORT="high"
-AK_GEMINI_COPY_MODEL="gemini-4-neon"   AK_GEMINI_COPY_EFFORT="high"
-AK_GEMINI_RISK_MODEL="gemini-4-neon"   AK_GEMINI_RISK_EFFORT="xhigh"
+# 每个槽位一对：型号 + 思考强度。真实值只在 models.env，这里不抄；查看用 slot --list
+AK_WORKER_MODEL=…     AK_WORKER_EFFORT=…     # 日常执行
+AK_HARD_MODEL=…       AK_HARD_EFFORT=…       # 攻坚（--hard）
+AK_FRONTEND_MODEL=…   AK_FRONTEND_EFFORT=…   # 前端实现（--frontend）
+AK_REVIEW_MODEL=…     AK_REVIEW_EFFORT=…     # 审查常规档
+AK_REVIEW_CRITICAL_EFFORT=…                  # 审查深审档
+AK_GEMINI_{PLAN,COPY,RISK}_MODEL / _EFFORT   # 只读顾问三个槽位
 AK_REVIEW_CRITICAL_PATTERN='(^|/)(auth|billing|payment|...)'
 ```
 
@@ -74,21 +76,21 @@ AK_REVIEW_CRITICAL_PATTERN='(^|/)(auth|billing|payment|...)'
 **配置缺失或为空时脚本直接拒绝启动**，退出码 1，绝不静默退回某个内置默认值。
 悄悄退回默认档位，等于把「显式指定」这件事整个作废 —— 那才是最危险的失败模式。
 
-`probe` 还会检查 `rules/` 和 `templates/` 里有没有人偷偷写回型号，有就报硬失败。
+`probe` 会调用 `rules-lint`，检查规则、模板、Skill 和 README 里有没有写回型号全名或代称（从 `models.env` 自动取），有就报硬失败。
 所以解耦是被机制守住的，不是靠自觉。
 
-### 两档分工：sol max 日常，astra max 攻坚
+### 两档分工：日常档与攻坚档
 
 执行层就两档，比例大约是「九成日常、一成攻坚」：
 
-| 档位 | 型号 | 什么时候用 |
+| 档位 | 槽位 | 什么时候用 |
 |---|---|---|
-| **日常主力**（默认） | `gpt-6.2-sol` `max` | 绝大多数活儿：写接口、改逻辑、修 bug、写测试 |
-| **攻坚**（`--hard`） | `gpt-6.2-astra` `max` | 不可逆迁移、并发/状态机、安全边界、跨模块重构、疑难排障、核心公共逻辑 |
+| **日常主力**（默认） | `AK_WORKER_*` | 绝大多数活儿：写接口、改逻辑、修 bug、写测试 |
+| **攻坚**（`--hard`） | `AK_HARD_*` | 不可逆迁移、并发/状态机、安全边界、跨模块重构、疑难排障、核心公共逻辑 |
 
 ```bash
-orca-worker "<任务>"            # 日常 → AK_WORKER_*（sol max）
-orca-worker --hard "<任务>"     # 攻坚 → AK_HARD_*（astra max）
+orca-worker "<任务>"            # 日常 → AK_WORKER_*
+orca-worker --hard "<任务>"     # 攻坚 → AK_HARD_*
 slot hard                       # 查看攻坚档解析成什么
 ```
 
@@ -110,7 +112,7 @@ review 能用文件名正则判「这块是不是碰钱/权限」，而「这个
 最后一条是经验：疑难排障时继续在原地用日常档试第三次，往往比一开始就升档更贵。
 前端代码走 `--frontend`（Antigravity），与 `--hard` 互斥——一个是换档，一个是换人。
 
-### 敏感路径自动升档### 敏感路径自动升档
+### 敏感路径自动升档
 
 `codex-review` 拿到 `git diff` 的文件名后，用 `AK_REVIEW_CRITICAL_PATTERN` 匹配；
 命中就把档位从 `AK_REVIEW_EFFORT` 换成 `AK_REVIEW_CRITICAL_EFFORT`，
@@ -149,7 +151,6 @@ agy-ask --bg ...                                  # 后台跑
 
 `--recon` 是给主控省 Token 用的：主控按 Token 计费，读大文件很贵，
 所以派活前先让订阅层的 Gemini 扫一遍，只带回「文件:行号 + 签名 + 约束」的清单。
-实测一次侦察返回 12 条事实、路径全部真实存在。
 
 关键设计：**只读靠内核保证，不靠模型自觉。** 用 `bwrap` 把根文件系统挂成只读，
 只有 `~/.gemini`、`~/.cache` 和一个临时目录可写。实测即使加
@@ -261,7 +262,7 @@ create 阶段收，所以按层建，保证依赖的 ID 已经存在）、**按�
 
 ### worker 之间的协议
 
-这套协议写在 `rules/CODEX.md` / `rules/GEMINI.md` 里，worker 自己遵守：
+这套协议写在 `templates/routing-block.md` 里（拼进仓库 `AGENTS.md`，Codex 与 Antigravity 都读），worker 自己遵守：
 
 - **`worker_done` 只发一次**，带 `--task-id` 与 `--dispatch-id`。不发的话主控收到的是
   `escalation`（worker stopped without reporting），等于任务白跑。
@@ -325,8 +326,7 @@ codex-review --effort max          # 临时指定档位
   每轮都重算：第 1 轮只改 `util.js` 走常规档，第 2 轮顺手加了 `auth/login.js`，会重新匹配并升档。
 - **只读沙箱**，它交回的是判断，不是补丁。
 - **并发安全**。状态文件按 `--absolute-git-dir` 定位，每个 worktree 一份；读改写全程 `flock`。
-  （踩过一个坑：`flock 9` 写进 `$( )` 命令替换里拿不到 fd，会以 `Bad file descriptor`
-  静默失败 —— 等于完全没锁。正确写法是 `( flock 9 ... ) 9>lock`。）
+  `flock` 的正确写法见 `docs/HISTORY.md`。
 
 退出码：`0` 通过，`4` 有 BLOCKER 待修，`5` 两轮未过需人工拍板，`6` `--no-escalate` 被拒。
 
@@ -341,21 +341,7 @@ codex-review --effort max          # 临时指定档位
 3. **敏感路径正则**。确认 `AK_REVIEW_CRITICAL_PATTERN` 有没有把无关业务文件误升到深审档。
    **只有排到第 3 条才需要改 `models.env`。**
 
-关键前提：**误报和升档是两件独立的事，常规档位下照样会误报。**
-`mean()` 那次浮点溢出误报发生在 `low` 档、`stats.js` 也不匹配敏感正则 —— 当时根本没升档。
-所以「两轮被卡 → 放宽正则」这个因果链是错的，别顺着它改配置。
-
-调这套标准花的时间最多，因为「拦什么」直接决定流程是帮手还是路障。实测踩到两次，都写进简报里了：
-
-- 第一版太宽：`mean()` 先求和再除，它拿 `mean([1e308, 1e308])` 报 BLOCKER。这是浮点极端，不是业务问题。
-- 收得太窄又会漏：求和从 `price` 改成 `price*qty`，缺 `qty` 时算出 `NaN`，这是**语义回归**，
-  但它以「仓库里没搜到调用方」为由降级成了 NIT。
-- 现在的分界是**输入是不是这一类函数本来就该处理的**：极端数值、并发窗口是 NIT；
-  导出的函数改了对正常业务输入的返回语义是 BLOCKER。
-- 最后加了不对称原则：拿不准一律选 NIT。漏一个 NIT 只是记一笔，误报一个 BLOCKER 会卡死上线。
-- 后来把三类最常出事的灰区单独写进 `rules/CODEX.md`：业务容错、缺省值、数值边界。
-  判据细到「改动新增了对可缺失字段的依赖 → 语义回归 BLOCKER」和
-  「改动前就依赖该字段 → 不是本次回归 NIT」，因为这两者最容易混。
+误报和升档是两件独立的事，常规档也会误报，别一卡住就去放宽正则。BLOCKER 判据是怎么调出来的见 `docs/HISTORY.md`。
 
 ## Skill 安装纪律
 
@@ -365,7 +351,7 @@ codex-review --effort max          # 临时指定档位
 
 | Agent | 适合装 | 不要装 |
 |---|---|---|
-| Claude Code（主控） | 调度类：`orchestration`、`contract-handoff` | 编码/框架/Git 流程类（frontend-design、react 规范、TDD、using-git-worktrees、executing-plans 等） |
+| Claude Code（主控） | 调度类：`orchestration`、`contract-handoff`；手动触发的 `grill-local` | 编码/框架/Git 流程类（frontend-design、react 规范、TDD、using-git-worktrees、executing-plans 等） |
 | AGY（前端实现 + 只读顾问） | 前端设计类：frontend-design、web-design-guidelines，以及对应技术栈的性能规范 | 后端架构、数据库迁移、Git 合并类 |
 | Codex（后端 + 审查） | systematic-debugging、test-driven-development、verification-before-completion | 视觉/UI 类；using-git-worktrees、finishing-a-development-branch、subagent-driven-development、using-superpowers |
 
@@ -407,7 +393,7 @@ codex-review --effort max          # 临时指定档位
 
 ```bash
 cd <你的仓库>
-project-init              # 写 AGENTS.md / CODEX.md / GEMINI.md / CLAUDE.md
+project-init              # 写 AGENTS.md / GEMINI.md / CLAUDE.md
 project-init --remove     # 卸掉
 project-init --dry-run    # 只看会改什么
 ```
@@ -416,19 +402,19 @@ project-init --dry-run    # 只看会改什么
 
 | 文件 | 谁读 | 内容 |
 |---|---|---|
-| `AGENTS.md` | Codex、Antigravity 都读 | 只有路由块（三端共享） |
-| `CODEX.md` | Codex | `CODEX.md` 全文 |
+| `AGENTS.md` | Codex、Antigravity 都读 | `templates/routing-block.md` + `rules/CODEX.md` |
 | `GEMINI.md` | Antigravity | `GEMINI.md` 全文 |
 | `CLAUDE.md` | Claude Code | `CLAUDE.md` 全文 |
 
-**为什么不把 `CODEX.md` 塞进 `AGENTS.md`：** 实测 Antigravity 也会读 `AGENTS.md`，
-塞进去等于把 Codex 专属规则交给 Google 模型。所以 `AGENTS.md` 只放三端都该知道的
-路由块，各家纪律各写各的文件。
+**为什么 `CODEX.md` 拼进 `AGENTS.md`：** Codex 只读 `AGENTS.md`，不认 `CODEX.md`；
+Antigravity 也读 `AGENTS.md`，两者都不认文件内分段，文件层面分不开。
+代价是 Antigravity 也会看到 Codex 的审查分级。主控只读 `CLAUDE.md`，看不到 `AGENTS.md`，
+所以调度规则写在 `rules/CLAUDE.md`，路由块只放执行层用得上的东西。
 
 只动标记块之间的内容，标记外一个字都不动；重复运行就地替换，不会叠加。
 这和 orchestration-kit 的 `<!-- orchestration-kit:start -->` 机制一致，两边可以共存。
 
-**不自动改 `.git/info/exclude`。** 试过三轮才确认这条思路不安全：exclude 是全仓库
+**不自动改 `.git/info/exclude`。** exclude 是全仓库
 **所有工作树共享**的一份，A 树写进去的 `/GEMINI.md` 会让 B 树同样被忽略，而 B 树里
 有人手写的未跟踪文件一旦被忽略，`git switch` 到跟踪同名文件的分支时 Git 会静默覆盖它，
 Git 里没有可恢复副本。所以脚本写完文件后只把实况打出来，加不加 ignore 由你决定。

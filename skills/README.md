@@ -125,7 +125,7 @@ Vercel 的 React 与 composition 两个 Skill 在 frontmatter 里标明 MIT。
 
 ### Claude Code（极薄主控）
 
-除 `orchestration` 和 `contract-handoff` 外不装。编码、框架、Git 流程类 Skill
+除 `orchestration`、`contract-handoff` 和手动触发的 `grill-local` 外不装。编码、框架、Git 流程类 Skill
 会让主控自己动手写代码或私建工作树，既烧 Token 又绕开 Orca。
 
 ## 装完检查

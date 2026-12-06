@@ -7,7 +7,7 @@
 # 检查四层：
 #   1. models.env 存在且每个槽位都显式给了型号和档位，档位在合法阶梯里
 #   2. 每个型号确实出现在对应 CLI 的可用模型列表里
-#   3. 引擎、依赖、派活脚本、规则模板、pstack 在位
+#   3. 引擎、依赖、派活脚本、规则模板在位；规则文字过 rules-lint
 #   4. --deep 时各发一次极低开销的真实调用
 #
 # 用法：probe [--deep] [--quiet]
@@ -144,12 +144,12 @@ fi
 if orca_bin="$(ak_orca_bin 2>/dev/null)"; then
   pass "orca → $orca_bin"
 else
-  warn "找不到 orca / orca-ide：oraca-worker 不可用，攻坚只能走 codex-worker --direct"
+  warn "找不到 orca / orca-ide：orca-worker 不可用，攻坚只能走 codex-worker --direct"
 fi
 
 # ---- 3. 脚本与规则 -------------------------------------------------------
 head2 "派活脚本与规则"
-for s in agy-ask codex-worker orca-worker codex-review worktree-new project-init ccf-init slot orca-status orca-fanout; do
+for s in agy-ask codex-worker orca-worker codex-review worktree-new project-init ccf-init slot orca-status orca-fanout rules-lint; do
   if [ -x "$KIT/bin/$s" ]; then pass "$s"; else fail "$s 缺失或不可执行"; fi
 done
 [ -f "$KIT/schemas/review.json" ] && pass "review schema" || fail "review schema 缺失"
@@ -198,14 +198,13 @@ for f in "$HOME/.claude/CLAUDE.md" "$ETC/AGENTS.md" "$HOME/.gemini/GEMINI.md"; d
   fi
 done
 
-# 规则文件里不该出现具体型号：出现了就是解耦被绕过。
-leaked="$(grep -rlE 'gpt-[0-9]|gemini-[0-9]|claude-(opus|sonnet|haiku|fable)-[0-9]' \
-  "$KIT/rules" "$KIT/templates" 2>/dev/null || true)"
-if [ -z "$leaked" ]; then
-  pass "规则与模板里没有写死型号"
+# 面向 agent 的文字交给 rules-lint：写死型号与代称、重复标题、编号跳号、
+# 已移除的工具与错拼、文档里写了但脚本没有的参数。
+if lint_out="$("$KIT/bin/rules-lint" --quiet 2>&1)"; then
+  pass "rules-lint：规则文字通过机器校验"
 else
-  fail "这些文件里写死了型号，模型换代会漏改："
-  printf '%s\n' "$leaked" | sed 's/^/          /'
+  fail "rules-lint 有问题："
+  printf '%s\n' "$lint_out" | sed 's/^/        /'
 fi
 
 # pstack 已从本套件的工作流里移除：它自带调度器，会和 Orca 抢工作树，
@@ -325,7 +324,7 @@ case "$WORKER_BACKEND" in
     elif ak_orca_ready; then
       pass "Orca runtime 可达（$orca_bin）"
       if [ "${ORCA_CLI_COMMAND:-}" = "" ]; then
-        warn "当前不在 Orca 托管终端里（ORCA_CLI_COMMAND 未注入）：oraca-worker 仍可调，但主控拿不到唤醒"
+        warn "当前不在 Orca 托管终端里（ORCA_CLI_COMMAND 未注入）：orca-worker 仍可调，但主控拿不到唤醒"
       else
         pass "在 Orca 托管终端里（ORCA_CLI_COMMAND 已注入）"
       fi

@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# rules-lint — 面向 agent 的文字（规则、模板、Skill、README）的机器校验。
+#
+# 能被脚本判定的约束写在这里，不再写进规则正文。查五类：
+#   1. 写死型号：models.env 里的型号全名、它们的代称（最后一段），以及常见型号前缀
+#   2. 一行里叠了两个标题标记（复制粘贴留下的重复标题）
+#   3. 行首有序列表编号重复或跳号
+#   4. 提到已移除的工具、常见错拼
+#   5. 文档里写的「脚本 --参数」在 bin/ 对应脚本里不存在
+#
+# 用法：rules-lint [--quiet]
+# 退出码：0 通过；1 有问题（逐条打印 文件:行号）。
+
+set -uo pipefail
+shopt -s nullglob
+
+KIT="${AGENT_KIT:-$HOME/.agent-kit}"
+QUIET=0
+for a in "$@"; do
+  case "$a" in
+    --quiet) QUIET=1 ;;
+    -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'rules-lint: 未知参数 %s\n' "$a" >&2; exit 1 ;;
+  esac
+done
+cd "$KIT" || { printf 'rules-lint: 进不去 %s\n' "$KIT" >&2; exit 1; }
+
+# 已移除、不该再出现在文字里的工具；踩过的错拼。
+REMOVED='pstack'
+TYPOS='oraca'
+SCRIPTS='agy-ask|orca-worker|orca-fanout|orca-status|codex-worker|codex-review|worktree-new|project-init|ccf-init|rules-lint|slot|probe'
+
+DOCS=()
+for f in rules/*.md templates/*.md skills/README.md skills/*/SKILL.md README.md; do
+  [ -f "$f" ] && DOCS+=("$f")
+done
+CODE=(lib.sh install.sh)
+for f in bin/*; do [ "$f" = bin/rules-lint ] || CODE+=("$f"); done
+
+bad=0
+hit() {
+  local s="$2"
+  [ "${#s}" -gt 180 ] && s="${s:0:180}…"
+  printf '  FAIL  [%s] %s\n' "$1" "$s"
+  bad=$((bad+1))
+}
+
+# ---- 1. 写死型号 ----------------------------------------------------------
+MODELS="${AGENT_KIT_MODELS:-$KIT/models.env}"
+[ -f "$MODELS" ] || { printf 'rules-lint: 缺少 %s\n' "$MODELS" >&2; exit 1; }
+full=""; alias=""
+while IFS= read -r m; do
+  [ -n "$m" ] || continue
+  full="$full|$(printf '%s' "$m" | sed 's/[.[\*^$()+?{|]/\\&/g')"
+  a="${m##*-}"
+  case "$a" in
+    ""|*[!a-z]*) ;;
+    *) [ "${#a}" -ge 3 ] && alias="$alias|$a" ;;
+  esac
+done < <(sed -nE 's/^AK_[A-Z_]*_MODEL=["'\'']?([^"'\'' ]+).*/\1/p' "$MODELS" | sort -u)
+
+generic='gpt-[0-9]|gemini-[0-9]|claude-(opus|sonnet|haiku|fable)-[0-9]'
+while IFS= read -r l; do hit 型号 "$l"; done \
+  < <(grep -HnE "($generic$full)" "${DOCS[@]}" 2>/dev/null)
+if [ -n "$alias" ]; then
+  while IFS= read -r l; do hit 型号代称 "$l"; done \
+    < <(LC_ALL=C grep -HnwE "(${alias#|})" "${DOCS[@]}" 2>/dev/null)
+fi
+
+# ---- 2. 重复标题 ----------------------------------------------------------
+while IFS= read -r l; do hit 重复标题 "$l"; done \
+  < <(grep -HnE '^#{1,6} .*[^#]#{2,6} ' "${DOCS[@]}" 2>/dev/null)
+
+# ---- 3. 有序列表编号 ------------------------------------------------------
+while IFS= read -r l; do hit 编号 "$l"; done < <(awk '
+  FNR == 1 { prev = 0; fence = 0 }
+  /^[[:space:]]*```/ { fence = !fence; next }
+  fence { next }
+  /^#/ { prev = 0; next }
+  /^[0-9]+\. / {
+    n = $1 + 0
+    if (prev && n != 1 && n != prev + 1)
+      printf "%s:%d: 编号 %d 接在 %d 后面\n", FILENAME, FNR, n, prev
+    prev = n
+  }
+' "${DOCS[@]}")
+
+# ---- 4. 已移除的工具与错拼 ------------------------------------------------
+while IFS= read -r l; do hit 已移除 "$l"; done \
+  < <(grep -HnwiE "($REMOVED)" "${DOCS[@]}" 2>/dev/null)
+while IFS= read -r l; do hit 错拼 "$l"; done \
+  < <(grep -HniE "$TYPOS" "${DOCS[@]}" "${CODE[@]}" 2>/dev/null)
+
+# ---- 5. 文档里的参数必须在脚本里存在 --------------------------------------
+while IFS=: read -r file line match; do
+  s="${match%% *}"
+  if [ ! -f "bin/$s" ]; then hit 参数 "$file:$line: bin/$s 不存在"; continue; fi
+  for flag in $(printf '%s\n' "$match" | grep -oE -e '--[a-z][a-z-]*[a-z]'); do
+    grep -qF -e "$flag" "bin/$s" || hit 参数 "$file:$line: $s $flag —— bin/$s 里没有这个参数"
+  done
+done < <(grep -HnoE "\b($SCRIPTS)( +[^ \`\"|)，。]+)*" "${DOCS[@]}" 2>/dev/null)
+
+# ---- 汇总 ----------------------------------------------------------------
+if [ "$bad" -gt 0 ]; then
+  [ "$QUIET" -eq 1 ] || printf '\nrules-lint：%s 处问题。改文字或改脚本，不要把检查调松。\n' "$bad"
+  exit 1
+fi
+[ "$QUIET" -eq 1 ] || printf 'rules-lint：%s 个文件通过。\n' "${#DOCS[@]}"
+exit 0

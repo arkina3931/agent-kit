@@ -394,7 +394,7 @@ apply_block() {
 wrap_rule() {
   local out="$1"; shift
   {
-    printf '<!-- agent-kit:start version=0.6.0-skills -->\n'
+    printf '<!-- agent-kit:start version=0.7.0-lean -->\n'
     for src in "$@"; do
       # 输入里的边界标记全剥掉，两种名字都剥 —— 路由模板自己带着一对
       # agent-kit 标记，漏剥会让内层 end 提前关掉外层块，重装时规则叠两份。

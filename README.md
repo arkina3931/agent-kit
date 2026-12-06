@@ -20,7 +20,7 @@
 ├── lib.sh                读配置、校验槽位、解析 Orca CLI（被 bin/ source）
 ├── README.md             本文件
 ├── bin/
-│   ├── agy-ask           Gemini 只读提问（侦察 / 方案 / 文案 / 风险）
+│   ├── agy-ask           Gemini 只读提问（侦察 / 普查 / 方案 / 文案 / 风险）
 │   ├── orca-worker       Orca 会话内派活（worker-start，工作树由 Orca 纳管）
 │   ├── orca-fanout       一条需求拆成 Task DAG，按依赖并行起多个 worker
 │   ├── orca-status       当前 Run 里全部 worker / Task / 决策门的一张表（只读）
@@ -138,10 +138,11 @@ AK_HUMAN_OVERRIDE=1 codex-review --no-escalate --base main
 
 ## 三个派活脚本
 
-### agy-ask — 侦察 / 方案 / 文案
+### agy-ask — 侦察 / 普查 / 方案 / 文案
 
 ```bash
 agy-ask --recon <仓库> "定位实现 X 要改的文件、签名和约束"  # 派活前侦察，≤20 行事实
+agy-ask --census <仓库> "<要改的事实>"            # 同类一并改普查，路径:行号 清单，不限行数
 agy-ask <目录> "<用户原话 + 必要背景>"          # 大方案、架构、数据模型
 agy-ask --copy <目录> "<给谁用+要做什么+当前文案>"  # 界面文案与交互
 agy-ask --risk <目录> "<改动说明>"                # 专挑边界漏洞

@@ -9,11 +9,13 @@
 # 用法：
 #   agy-ask [选项] <目录> "<任务>"
 #   agy-ask --recon <仓库> "定位实现 X 要改的文件、签名和约束"   # 派活前侦察
+#   agy-ask --census <仓库> "<要改的事实：字段名 / 文案 / 常量 / 行为>"   # 同类一并改普查
 #   agy-ask --copy <目录> "<目标用户 + 任务 + 当前文案>"
 #   agy-ask --resume <conversation_id> <目录> "<追加>"
 #
 # 选项：
 #   --recon           侦察模式：只给文件路径、签名、约束，≤20 行，不给方案
+#   --census          普查模式：列出一个事实在仓库里出现的每一处，不限行数，不给方案
 #   --copy            文案模式：改界面 / 产品文案与交互，不评架构
 #   --plan            方案模式（默认）：架构、数据模型、整体改法、头脑风暴
 #   --risk            风险模式：专挑边界漏洞、并发、状态机、安全
@@ -50,6 +52,7 @@ while [ $# -gt 0 ]; do
     --plan) MODE="plan"; shift ;;
     --risk) MODE="risk"; shift ;;
     --recon) MODE="recon"; shift ;;
+    --census) MODE="census"; shift ;;
     --model) [ $# -ge 2 ] || die "--model 需要参数"; MODEL_OVERRIDE="$2"; shift 2 ;;
     --effort) [ $# -ge 2 ] || die "--effort 需要参数"; EFFORT_OVERRIDE="$2"; shift 2 ;;
     --resume) [ $# -ge 2 ] || die "--resume 需要参数"; RESUME="$2"; shift 2 ;;
@@ -71,6 +74,8 @@ case "$MODE" in
   risk) ak_slot AK_GEMINI_RISK_MODEL AK_GEMINI_RISK_EFFORT ;;
   # 侦察用方案槽位：同样是"读代码 + 理解结构"，档位足够。
   recon) ak_slot AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT ;;
+  # 普查同样是读代码 + 搜全仓，用方案槽位。
+  census) ak_slot AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT ;;
   *)    ak_slot AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT ;;
 esac
 MODEL="${MODEL_OVERRIDE:-$AK_MODEL}"
@@ -102,6 +107,7 @@ case "$MODE" in
   copy) ROLE='你在给一个已经写出一版文案的团队做界面文案与交互顾问。你只改文案和交互，不评架构、不写代码。' ;;
   risk) ROLE='你在给一个已经成型的方案做对抗性评估，专找边界漏洞：并发、状态机、失败重试、权限、数据一致性、不可逆迁移。不要复述方案。' ;;
   recon) ROLE='你是代码侦察兵。你在给一个按 Token 计费的主控做前期侦察，他读大文件很贵，所以你的输出必须短且全是事实。' ;;
+  census) ROLE='你是代码普查员。主控要改一个事实（字段名、文案、常量、行为），你负责找出它在仓库里出现的每一处。漏一处就要多返工一次。' ;;
   *)    ROLE='你是独立出方案的军师，负责架构选型、数据模型、整体改法、产品方向和头脑风暴。你只看得到任务描述和这个目录里的代码。' ;;
 esac
 
@@ -119,6 +125,24 @@ if [ "$MODE" = "recon" ]; then
 <文件路径>:<行号>  <关键内容一句话>
 <文件路径>:<行号>  <关键内容一句话>
 约束：<必须遵守的约定>
+推测项：<没确认的事 + 用什么命令能确认>
+
+任务：
+$TASK"
+elif [ "$MODE" = "census" ]; then
+  # 普查模式：给「同类一并改」的全量清单，不受侦察的 20 行限制。
+  PROMPT="$ROLE
+
+硬性要求（违反即视为无效回答）：
+1. 只读。不要创建、修改、删除任何文件。
+2. **只给清单**，不给方案、不评好坏。不限行数，每条一行。
+3. 覆盖面：代码、界面文案、文档、测试、配置、脚本与迁移，以及并列入口（其他入口、变体、移动端与桌面、深浅色、各语言文件）。
+4. 每条都必须是真读到的。路径编错一条，下游 worker 就会白跑一轮。
+5. 用这个格式，不要小标题和客套话：
+
+<文件路径>:<行号>  <原文片段>
+搜索命令：<实际跑过的 rg 命令，每条一行>
+没覆盖到：<哪类位置没查，为什么>；都查了写「无」
 推测项：<没确认的事 + 用什么命令能确认>
 
 任务：

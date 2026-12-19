@@ -2,19 +2,19 @@
 # orca-status — 一条命令看清当前 Run 里的全部 worker 与 Task。只读。
 #
 # 存在的理由：并行派活以后，主控最贵的一步是「现在谁做完了、谁卡住了、该我拍板什么」。
-# 让它自己去 parse 三份 JSON、再对齐 dispatch 和 task，每看一次全局就烧一次 Token。
-# 这里把三份 JSON 压成一张表，主控只读这张表。
+# 这里把几份 JSON 压成一张表，主控只读这张表。
 #
-# 只读：不派活、不改状态、不发消息。看一眼不会影响任何 worker。
+# 只读：不派活、不改状态、不发消息。--mail 只 peek 未读消息，不消费邮箱。
 #
 # 用法：
 #   orca-status                  当前 Run 的一张表
-#   orca-status --mail           顺便收一次未读消息（会标记已读）
+#   orca-status --mail           顺便看一次未读消息（--peek，不标记已读/不消费）
 #   orca-status --all            列出本机所有 Run 的概况
 #   orca-status --run <id>       指定 Run
 #   orca-status --json           输出结构化结果，便于脚本消费
 #
-# 退出码：0 正常；1 环境错误；2 Orca 不可达；3 没有绑定的 Run。
+# 退出码：0 正常；1 参数/环境错误；2 Orca 不可达或查询失败（状态未知）；
+#         3 没有绑定的 Run。
 
 set -uo pipefail
 
@@ -27,6 +27,8 @@ JSON_OUT=0
 RUN_OVERRIDE=""
 
 die() { printf 'orca-status: %s\n' "$*" >&2; exit 1; }
+die2() { printf 'orca-status: %s\n' "$*" >&2; exit 2; }
+die3() { printf 'orca-status: %s\n' "$*" >&2; exit 3; }
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
 
 while [ $# -gt 0 ]; do
@@ -40,21 +42,24 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$ALL" -eq 1 ] && [ "$MAIL" -eq 1 ]; then
+  die "--all 与 --mail 不能同时用：邮件查询必须限定到一个 Run，别混淆上下文"
+fi
+
 . "$KIT/lib.sh"
 
 ORCA="$(ak_orca_bin)" || die "找不到 orca / orca-ide
 在 Orca 托管终端里应自动注入 ORCA_CLI_COMMAND；外部终端请确认 Orca 已安装。"
 command -v jq >/dev/null 2>&1 || die "找不到 jq"
-ak_orca_ready || die "Orca runtime 不可达。先启动 Orca。"
+ak_orca_ready || die2 "Orca runtime 不可达。先启动 Orca。"
 
-# 统一带 --environment local：只要 shell 里设了 ORCA_ENVIRONMENT 或配对码，
-# 不带这个参数的 orchestration 命令可能落到别的 Orca 上 —— 建的 Task 和起的
-# worker 就不在同一个地方，事后完全对不上。skill 要求所有 run/task/worker
-# 命令都显式钉在本机。
 orca_json() { timeout 45 "$ORCA" "$@" --environment local --json 2>&1; }
 
 if [ "$ALL" -eq 1 ]; then
-  raw="$(orca_json orchestration run-list --limit 40)" || { printf '%s\n' "$raw" >&2; die "run-list 调用失败"; }
+  raw="$(orca_json orchestration run-list --limit 40)" || die2 "run-list 调用失败"
+  if ! printf '%s' "$raw" | jq -e '.ok == true' >/dev/null 2>&1; then
+    die2 "读不到 Run 列表：$(ak_orca_error "$raw")"
+  fi
   if [ "$JSON_OUT" -eq 1 ]; then
     printf '%s\n' "$raw" | jq '.result'
     exit 0
@@ -77,41 +82,81 @@ if [ "$ALL" -eq 1 ]; then
   exit 0
 fi
 
-# ---- 定位 Run --------------------------------------------------------------
-RUN="$RUN_OVERRIDE"
-if [ -z "$RUN" ]; then
-  # 优先用 orca-worker 记下的那条；没有就问 Orca 当前绑定了什么。
+# ---- 定位 Run：显式 > 当前围栏绑定 > 本地记录；查询失败不当成空 --------
+RUN=""
+RUN_SOURCE=""
+if [ -n "$RUN_OVERRIDE" ]; then
+  RUN="$RUN_OVERRIDE"
+  RUN_SOURCE="--run"
+else
+  bound=""
+  if ! bound="$(ak_orca_bound_run "$ORCA" 20)"; then
+    die2 "查询当前绑定的 Run 失败，状态未知（不会回退到本地缓存猜一个）"
+  fi
+  cache_run=""
   if repo_id="$(git -C "$(pwd)" rev-parse --absolute-git-dir 2>/dev/null)"; then
     f="$RUN_DIR/$(printf '%s' "$repo_id" | sha1sum | cut -c1-12).current"
-    [ -f "$f" ] && RUN="$(cat "$f" 2>/dev/null)"
+    [ -f "$f" ] && cache_run="$(cat "$f" 2>/dev/null || true)"
+  fi
+  if [ -n "$bound" ]; then
+    RUN="$bound"; RUN_SOURCE="当前绑定"
+    if [ -n "$cache_run" ] && [ "$cache_run" != "$bound" ]; then
+      printf 'orca-status: 注意 —— 本地记录 Run %s 与当前绑定 %s 不一致，以当前绑定为准。\n' "$cache_run" "$bound" >&2
+    fi
+  elif [ -n "$cache_run" ]; then
+    RUN="$cache_run"; RUN_SOURCE="本地记录"
   fi
 fi
-if [ -z "$RUN" ]; then
-  RUN="$(orca_json orchestration run-current | jq -r '.result.runId // empty' 2>/dev/null)"
-fi
-[ -n "$RUN" ] || die "没有绑定的 Run。先在某个仓库里派一次活（orca-worker \"<任务>\"），或用 --run <id> / --all 指定。"
+[ -n "$RUN" ] || die3 "没有绑定的 Run。先在某个仓库里派一次活（orca-worker \"<任务>\"），或用 --run <id> / --all 指定。"
 
-tasks_raw="$(orca_json orchestration task-list --run "$RUN")"
-workers_raw="$(orca_json orchestration worker-list --run "$RUN")"
-gates_raw="$(orca_json orchestration gate-list --run "$RUN" 2>/dev/null || printf '{"ok":true,"result":{"gates":[]}}')"
+# 任务、worker、决策门分开查；任一失败都返回 unknown，不假装空列表。
+tasks_raw="$(orca_json orchestration task-list --run "$RUN")" || die2 "task-list 调用失败"
+printf '%s' "$tasks_raw" | jq -e '.ok == true' >/dev/null 2>&1 || die2 "读不到 Task 列表：$(ak_orca_error "$tasks_raw")"
 
-if ! printf '%s' "$tasks_raw" | jq -e '.ok == true' >/dev/null 2>&1; then
-  die "读不到 Task 列表：$(ak_orca_error "$tasks_raw")"
+workers_raw="$(orca_json orchestration worker-list --run "$RUN")" || die2 "worker-list 调用失败"
+printf '%s' "$workers_raw" | jq -e '.ok == true' >/dev/null 2>&1 || die2 "读不到 worker 列表：$(ak_orca_error "$workers_raw")"
+
+gates_raw="$(orca_json orchestration gate-list --run "$RUN")" || die2 "gate-list 调用失败"
+printf '%s' "$gates_raw" | jq -e '.ok == true' >/dev/null 2>&1 || die2 "读不到决策门列表：$(ak_orca_error "$gates_raw")"
+
+mail_raw=""
+mail_ok=1
+mail_err=""
+if [ "$MAIL" -eq 1 ]; then
+  # --peek 是必须的：check 默认语义是取走并标记已处理，会消费掉未读消息；
+  # Orca 一旦认为消息已处理，就不会再唤醒主控。监控视图只观察，不消费邮箱。
+  mail_raw="$(orca_json orchestration check --peek --run "$RUN" \
+    --types worker_done,escalation,decision_gate,question 2>/dev/null || true)"
+  if ! printf '%s' "$mail_raw" | jq -e '.ok == true' >/dev/null 2>&1; then
+    mail_ok=0
+    mail_err="$(ak_orca_error "$mail_raw")"
+  fi
 fi
 
 if [ "$JSON_OUT" -eq 1 ]; then
-  jq -n --arg run "$RUN" \
-    --argjson tasks "$(printf '%s' "$tasks_raw" | jq '.result.tasks // []')" \
-    --argjson workers "$(printf '%s' "$workers_raw" | jq '.result.workers // []' 2>/dev/null || echo '[]')" \
-    --argjson gates "$(printf '%s' "$gates_raw" | jq '.result.gates // []' 2>/dev/null || echo '[]')" \
-    '{run:$run, tasks:$tasks, workers:$workers, gates:$gates}'
+  if [ "$MAIL" -eq 1 ]; then
+    jq -n --arg run "$RUN" --arg source "$RUN_SOURCE" \
+      --argjson tasks "$(printf '%s' "$tasks_raw" | jq '.result.tasks // []')" \
+      --argjson workers "$(printf '%s' "$workers_raw" | jq '.result.workers // []')" \
+      --argjson gates "$(printf '%s' "$gates_raw" | jq '.result.gates // []')" \
+      --argjson mail_ok "$mail_ok" \
+      --arg mail_err "$mail_err" \
+      --argjson mail_msgs "$(printf '%s' "$mail_raw" | jq '.result.messages // []' 2>/dev/null || echo '[]')" \
+      '{run:$run, runSource:$source, tasks:$tasks, workers:$workers, gates:$gates,
+        mail:{ok:($mail_ok == 1), messages:$mail_msgs, error:$mail_err}}'
+    [ "$mail_ok" -eq 1 ] || exit 2
+  else
+    jq -n --arg run "$RUN" --arg source "$RUN_SOURCE" \
+      --argjson tasks "$(printf '%s' "$tasks_raw" | jq '.result.tasks // []')" \
+      --argjson workers "$(printf '%s' "$workers_raw" | jq '.result.workers // []')" \
+      --argjson gates "$(printf '%s' "$gates_raw" | jq '.result.gates // []')" \
+      '{run:$run, runSource:$source, tasks:$tasks, workers:$workers, gates:$gates}'
+  fi
   exit 0
 fi
 
 # ---- 汇总成一张表 ----------------------------------------------------------
-# Task 是责任，Dispatch 是尝试。一个 Task 可能换过好几个 worker，
-# 所以两张表分开打，用 taskId 对齐，不要合成一张看起来像一一对应的表。
-printf '=== Run %s ===\n' "$RUN"
+printf '=== Run %s（来源：%s）===\n' "$RUN" "$RUN_SOURCE"
 
 n_workers="$(printf '%s' "$workers_raw" | jq -r '(.result.workers // []) | length' 2>/dev/null)"
 if [ "${n_workers:-0}" -eq 0 ]; then
@@ -129,8 +174,6 @@ else
   awk -F'\t' '{
     marker = ($2 == "succeeded") ? "✔" : (($2 == "failed") ? "✘" : (($2 == "ready" || $2 == "dispatched") ? "…" : "·"))
     live = ($3 == "live") ? "运行中" : (($3 == "exited") ? "已退出" : "未确认")
-    # CJK 一个字符占两列，awk 按字符数算会错位。这里不追求严格对齐，
-    # 只用制表符把字段分开，让终端自己排 —— 比手工补空格可靠。
     printf "  %s  %-20s %-10s %-8s %-12s %s\n", marker, $1, $2, live, $4, $5
   }'
 fi
@@ -167,26 +210,24 @@ if [ "${n_gates:-0}" -gt 0 ]; then
 fi
 
 if [ "$MAIL" -eq 1 ]; then
-  # --peek 是必须的，不是可选。check 的默认语义是「取走并标记已处理」，
-  # 不带 --peek 就会把未读消息消费掉 —— 而 Orca 一旦认为消息已被处理，
-  # 就不会再唤醒主控。一条 escalation 被这里悄悄吃掉，等于任务永远卡住。
-  # skill 也明说了：不要跑那种「plain check」的脚本，用 --peek 看就好。
-  mail_raw="$(orca_json orchestration check --peek --types worker_done,escalation,decision_gate,question 2>/dev/null || true)"
-  if printf '%s' "$mail_raw" | jq -e '.ok == true' >/dev/null 2>&1; then
+  if [ "$mail_ok" -eq 1 ]; then
     n_mail="$(printf '%s' "$mail_raw" | jq -r '[(.result.messages // [])[]?] | length' 2>/dev/null)"
     if [ "${n_mail:-0}" -gt 0 ]; then
-      printf '\n未读消息\n'
+      printf '\n未读消息（peek，未消费）\n'
       printf '%s' "$mail_raw" | jq -r '
         (.result.messages // [])[]? |
         [ (.type // "?"), (.subject // "（无主题）"), (.id // "") ] | @tsv' 2>/dev/null |
       awk -F'\t' '{ printf "  [%-14s] %s\n     id=%s\n", $1, $2, $3 }'
       printf '  → 问你的用 orca orchestration reply --id <id> --body "<回答>"\n'
+      printf '  → 主控按唤醒说明处理消息；这个视图不消费邮箱\n'
     else
       printf '\n没有未读消息。\n'
     fi
   else
-    printf '\n（收消息失败：%s）\n' "$(ak_orca_error "$mail_raw")"
+    printf '\n（收消息失败：%s）\n' "$mail_err"
   fi
 fi
 
 printf '\n'
+[ "$MAIL" -eq 1 ] && [ "$mail_ok" -ne 1 ] && exit 2
+exit 0

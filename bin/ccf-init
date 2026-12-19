@@ -1,22 +1,23 @@
 #!/usr/bin/env bash
-# ccf-init — 仓库级 Skill 挂载：把指定 Skill 装进本仓库的 .agents/skills/。
-#            （c=在本仓库下执行，c=clone 远端，f-init=拉取并写入）
+# ccf-init — 仓库级 Skill 挂载：把指定 Skill 装进本仓库的 .agents/skills/（或 .claude/skills/）。
+#            （c=在本仓库下执行，c=clone 远端，f-init=拉取并校验后写入）
 #
-# 为什么按仓库而不是全局：业务强相关的 Skill（论文复现、某个数据库栈、某个知识库工具）
-# 只对该仓库有意义。装到全局会让别的项目也背上它的元信息，主控按 Token 计费时尤其亏。
+# 为什么按仓库而不是全局：业务强相关的 Skill 只对该仓库有意义。装到全局会让别的项目
+# 也背上它的元信息，主控按 Token 计费时尤其亏。
 #
-# 各 CLI 的项目级 Skill 目录（实测结论，非推测）：
+# 各 CLI 的项目级 Skill 目录（实测结论）：
 #   .agents/skills/   Codex 与 Antigravity 都读
 #   .claude/skills/   Claude Code
-# 本脚本默认只写 .agents/skills/，即给执行层用；主控侧要装用 --claude。
 #
-# 只做三件事：从远端取到临时目录、校验 SKILL.md、复制进仓库。
-# 不自动装依赖、不改 package.json、不写全局目录。
+# 安全与归属：
+#   - 每个目标端分别记录来源、固定提交、名称、相对路径与逐文件摘要（.ccf-init.state.json）。
+#   - 默认拒绝覆盖非本脚本托管、或已被手工修改的目录（拒绝软链目标）。
+#   - 先暂存并校验（SKILL.md frontmatter、相对引用、软链不越界），校验通过后原子替换。
+#   - 卸载前核对归属、路径与摘要；证据缺失或被改过就保留并报告。
+#   - 预览/--list 不创建任何目标目录，也不写状态文件。
 #
 # 用法：
 #   ccf-init [选项] [preset|仓库#skill,skill...]
-#
-# 不给来源时用默认预设 research（论文复现的两个），所以 cd 进仓库直接 `ccf-init` 就能用。
 #
 # 预设：
 #   research    论文复现套件：lllllllama/RigorPilot-Skills 的
@@ -30,11 +31,12 @@
 #   --claude       装到 .claude/skills/（主控侧）而不是 .agents/skills/
 #   --all          允许 owner/repo 形式取整仓全部 Skill
 #   --list         只列出远端有哪些 Skill，不装
-#   --remove       删掉本仓库里由本脚本装过的 Skill（读 .ccf-init.state）
-#   --dry-run      只说要做什么，不落盘
+#   --rev <ref>    固定到某个分支/标签/提交再安装（会记录解析后的 commit）
+#   --remove       删掉本仓库里由本脚本装过且完整未改的 Skill
+#   --dry-run      只预演会做什么，不写目标目录、不写状态
 #   -h, --help
 #
-# 退出码：0 成功；1 参数或环境错误；2 网络/取用失败；3 校验不通过。
+# 退出码：0 成功；1 参数或环境错误；2 网络/取用失败；3 校验或归属冲突。
 
 set -uo pipefail
 
@@ -45,9 +47,11 @@ ALLOW_ALL=0
 LIST_ONLY=0
 REMOVE=0
 SPEC=""
+REV=""
 REPO=""
 
 die() { printf 'ccf-init: %s\n' "$*" >&2; exit 1; }
+fail3() { printf 'ccf-init: %s\n' "$*" >&2; exit 3; }
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
 
 while [ $# -gt 0 ]; do
@@ -55,6 +59,7 @@ while [ $# -gt 0 ]; do
     --claude) CLAUDE_SIDE=1; shift ;;
     --all) ALLOW_ALL=1; shift ;;
     --list) LIST_ONLY=1; shift ;;
+    --rev) [ $# -ge 2 ] || die "--rev 需要参数"; REV="$2"; shift 2 ;;
     --remove) REMOVE=1; shift ;;
     --dry-run) DRY=1; shift ;;
     -h|--help) usage ;;
@@ -64,48 +69,216 @@ while [ $# -gt 0 ]; do
 done
 
 # 不给来源时用默认预设 research，让 cd 进仓库直接 `ccf-init` 就能用。
-# --list 和 --remove 也一样：前者常用来先看默认预设里有什么。
 if [ "$REMOVE" -eq 0 ] && [ -z "$SPEC" ]; then
   SPEC="research"
 fi
-
 [ -n "$SPEC" ] || [ "$REMOVE" -eq 1 ] || die "缺 Skill 来源（-h 看用法）"
+
 REPO="$(pwd)"
 git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "$REPO 不是 git 仓库"
 ROOT="$(git -C "$REPO" rev-parse --show-toplevel)"
+ROOT="$(cd "$ROOT" && pwd -P)"
 
 if [ "$CLAUDE_SIDE" -eq 1 ]; then
-  SKILL_DIR="$ROOT/.claude/skills"
+  SKILL_REL=".claude/skills"
   TARGET_WHO="Claude Code（主控）"
+  CLAUDE_FLAG=" --claude"
 else
-  SKILL_DIR="$ROOT/.agents/skills"
+  SKILL_REL=".agents/skills"
   TARGET_WHO="Codex 与 Antigravity（执行层）"
+  CLAUDE_FLAG=""
 fi
-STATE_FILE="$ROOT/.ccf-init.state"
+SKILL_DIR="$ROOT/$SKILL_REL"
+STATE_FILE="$ROOT/.ccf-init.state.json"
+LOCK_FILE="$ROOT/.ccf-init.lock"
+LEGACY_STATE="$ROOT/.ccf-init.state"
+TMPFILES=()
+cleanup() { [ "${#TMPFILES[@]}" -gt 0 ] && rm -rf "${TMPFILES[@]}"; }
+trap cleanup EXIT
 
-# --remove 不需要来源，提前走，别去解析 SPEC。
+need_jq() { command -v jq >/dev/null 2>&1 || die "找不到 jq（状态文件读写与摘要核对依赖它）"; }
+need_jq
+command -v git >/dev/null 2>&1 || die "缺 git"
+command -v flock >/dev/null 2>&1 || die "缺 flock"
+
+# ---- 路径与清单工具 --------------------------------------------------------
+valid_skill_name() {
+  case "$1" in ''|*/*|.*|*..*) return 1 ;; esac
+  return 0
+}
+
+# 逐文件清单：D 目录 / F 文件+sha256 / L 软链+目标；按路径排序。
+manifest_of() {
+  local dir="$1" p rel
+  (
+    cd "$dir" || exit 1
+    find . -mindepth 1 -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' p; do
+      rel="${p#./}"
+      if [ -L "$p" ]; then
+        printf 'L\t%s\t%s\n' "$rel" "$(readlink "$p")"
+      elif [ -d "$p" ]; then
+        printf 'D\t%s\t\n' "$rel"
+      elif [ -f "$p" ]; then
+        printf 'F\t%s\t%s\n' "$rel" "$(sha256sum -- "$p" | cut -d' ' -f1)"
+      else
+        printf 'O\t%s\t\n' "$rel"
+      fi
+    done
+  )
+}
+
+manifest_json() { # 读 stdin 文本清单 -> JSON 字符串数组（每行一个元素）
+  jq -R -s -c 'split("\n") | map(select(length > 0))'
+}
+
+# 检查 Skill 目录：frontmatter、相对引用、软链不越界。
+validate_skill_dir() { # <dir> <expected_name>
+  local dir="$1" want="$2" real_dir fm_name errs=0 p tgt real_tgt
+  [ -d "$dir" ] || { printf '  ✗ %s：目录不存在\n' "$want"; return 1; }
+  [ -f "$dir/SKILL.md" ] || { printf '  ✗ %s：缺 SKILL.md\n' "$want"; return 1; }
+  real_dir="$(cd "$dir" && pwd -P)"
+  fm_name="$(awk 'NR==1&&/^---[[:space:]]*$/{f=1;next} f&&/^---[[:space:]]*$/{exit} f&&/^name:/{sub(/^name:[[:space:]]*/,"");print;exit}' "$dir/SKILL.md")"
+  if [ -z "$fm_name" ]; then
+    printf '  ✗ %s：SKILL.md 没有 frontmatter name\n' "$want"
+    return 1
+  fi
+  if [ "$fm_name" != "$want" ]; then
+    printf '  ✗ %s：frontmatter name 是 %s，与目录名不一致\n' "$want" "$fm_name"
+    return 1
+  fi
+  # 软链不能指向 Skill 目录外（安装只带本目录，越界目标在新环境不可用也不该被展开）。
+  while IFS= read -r -d '' p; do
+    tgt="$(readlink "$p" 2>/dev/null || true)"
+    real_tgt="$(readlink -f "$p" 2>/dev/null || true)"
+    case "$real_tgt" in
+      "$real_dir"/*) ;;
+      *)
+        printf '  ✗ %s：软链越界或失效 %s -> %s\n' "$want" "${p#"$dir"/}" "${tgt:-?}"
+        errs=$((errs + 1))
+        ;;
+    esac
+  done < <(find "$dir" -type l -print0)
+  # Markdown 相对引用必须在该 Skill 目录里真实存在。
+  while IFS= read -r link; do
+    [ -n "$link" ] || continue
+    case "$link" in
+      http://*|https://*|mailto:*|'#'*|'') continue ;;
+    esac
+    link="${link%%#*}"
+    link="${link%%\?*}"
+    [ -n "$link" ] || continue
+    case "$link" in
+      /*) printf '  ✗ %s：SKILL.md 引用绝对路径 %s，安装后不随包可用\n' "$want" "$link"; errs=$((errs + 1)); continue ;;
+    esac
+    if [ ! -e "$dir/$link" ]; then
+      printf '  ✗ %s：SKILL.md 引用的相对文件不存在：%s\n' "$want" "$link"
+      errs=$((errs + 1))
+    fi
+  done < <(grep -oE '\]\([^)]+\)' "$dir/SKILL.md" 2>/dev/null | sed -E 's/^\]\((.*)\)$/\1/' | tr -d '<>')
+  if [ "$errs" -gt 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+# 状态文件访问 ----------------------------------------------------------------
+state_init_if_needed() {
+  if [ ! -s "$STATE_FILE" ]; then
+    printf '{"version":1,"targets":{}}\n' >"$STATE_FILE" 2>/dev/null || return 1
+    chmod 600 "$STATE_FILE" 2>/dev/null || true
+  fi
+  jq -e 'type=="object" and (.targets|type=="object")' "$STATE_FILE" >/dev/null 2>&1
+}
+
+state_get_target() { # <target_rel>
+  [ -s "$STATE_FILE" ] || { printf '{}\n'; return 0; }
+  jq -c --arg t "$1" '.targets[$t] // {}' "$STATE_FILE" 2>/dev/null || printf '{}\n'
+}
+
+state_write() { # <new_json_file>
+  local src="$1" tmp
+  tmp="$(mktemp "$ROOT/.ccf-init.state.XXXXXX")" || return 1
+  cp -- "$src" "$tmp" || { rm -f "$tmp"; return 1; }
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$STATE_FILE" || { rm -f "$tmp"; return 1; }
+  return 0
+}
+
+acquire_lock() {
+  exec 9>>"$LOCK_FILE" || die "打不开锁文件：$LOCK_FILE"
+  flock 9 || die "拿不到 ccf-init 锁"
+}
+
+# ---- remove ----------------------------------------------------------------
 if [ "$REMOVE" -eq 1 ]; then
-  # ---- remove ----
-  [ -f "$STATE_FILE" ] || die "没有 $STATE_FILE，无从判断哪些是本脚本装的"
-  removed=0
+  if [ -f "$LEGACY_STATE" ]; then
+    printf 'ccf-init: 发现旧版 %s（只有名字、没有摘要），无法证明归属与完整性；保留不动。请人工核对后再处理。\n' "$LEGACY_STATE" >&2
+  fi
+  [ -s "$STATE_FILE" ] || die "没有可信的安装记录 $STATE_FILE，无从判断哪些是本脚本装的"
+  jq -e 'type=="object" and (.targets|type=="object")' "$STATE_FILE" >/dev/null 2>&1 || die "状态文件损坏：$STATE_FILE"
+  [ "$DRY" -eq 0 ] && acquire_lock
+
+  target_state="$(state_get_target "$SKILL_REL")"
+  if [ "$(printf '%s' "$target_state" | jq 'keys | length')" -eq 0 ]; then
+    printf '没有 %s 的托管记录（当前记录只覆盖其他目标端）。\n' "$SKILL_DIR"
+    exit 0
+  fi
+
+  removed=0; kept=0
+  declare -a remove_names=()
   while IFS= read -r s; do
     [ -n "$s" ] || continue
+    valid_skill_name "$s" || { printf '  ! 记录里的名字不合法，跳过：%s\n' "$s"; kept=$((kept + 1)); continue; }
     d="$SKILL_DIR/$s"
-    if [ -d "$d" ]; then
-      if [ "$DRY" -eq 1 ]; then
-        printf '  [dry] rm -rf %s\n' "$d"
-      else
-        rm -rf "$d" && printf '  已删除 %s\n' "$d"
-      fi
-      removed=$((removed+1))
+    rec="$(printf '%s' "$target_state" | jq -c --arg s "$s" '.[$s] // empty')"
+    if [ -z "$rec" ]; then kept=$((kept + 1)); continue; fi
+    if [ -L "$d" ]; then
+      printf '  ! %s 是软链，不是本脚本装的普通目录，保留不动\n' "$d"
+      kept=$((kept + 1)); continue
     fi
-  done <"$STATE_FILE"
-  if [ "$DRY" -eq 0 ]; then rm -f "$STATE_FILE"; fi
-  printf '共处理 %s 个。只删本脚记录过的，手写的不动。\n' "$removed"
+    if [ ! -e "$d" ]; then
+      printf '  - %s 已不在，清掉记录\n' "$s"
+      remove_names+=("$s")
+      continue
+    fi
+    [ -d "$d" ] || { printf '  ! %s 不是目录，保留不动\n' "$d"; kept=$((kept + 1)); continue; }
+    rec_manifest="$(printf '%s' "$rec" | jq -c '.manifest // []')"
+    cur_manifest="$(manifest_of "$d" | manifest_json)"
+    if [ "$rec_manifest" != "$cur_manifest" ]; then
+      printf '  ! %s 内容已变化（或记录缺摘要），无法证明是本脚本装的原样，保留不动\n' "$s"
+      kept=$((kept + 1)); continue
+    fi
+    if [ "$DRY" -eq 1 ]; then
+      printf '  [dry] 会删除 %s\n' "$d"
+      remove_names+=("$s")
+    else
+      trash="$SKILL_DIR/.ccf-remove-$$-$RANDOM"
+      if mv -- "$d" "$trash" 2>/dev/null; then
+        rm -rf -- "$trash"
+        printf '  已删除 %s\n' "$d"
+        removed=$((removed + 1))
+        remove_names+=("$s")
+      else
+        printf '  ! 删除 %s 失败，记录保留\n' "$s"
+        kept=$((kept + 1))
+      fi
+    fi
+  done < <(printf '%s' "$target_state" | jq -r 'keys[]')
+
+  if [ "$DRY" -eq 0 ] && [ "${#remove_names[@]}" -gt 0 ]; then
+    tmp_json="$(mktemp "${TMPDIR:-/tmp}/ccf-state.XXXXXX")"; TMPFILES+=("$tmp_json")
+    jq --arg t "$SKILL_REL" --argjson names "$(printf '%s\n' "${remove_names[@]}" | jq -R . | jq -sc .)" '
+      reduce $names[] as $n (.; .targets[$t] |= del(.[$n])) |
+      if ((.targets[$t] // {}) | keys | length) == 0 then .targets |= del(.[$t]) else . end
+    ' "$STATE_FILE" >"$tmp_json" || die "更新状态文件失败"
+    state_write "$tmp_json" || die "写状态文件失败"
+    if [ "$(jq '.targets | keys | length' "$STATE_FILE")" -eq 0 ]; then rm -f -- "$STATE_FILE"; fi
+  fi
+  printf '共处理 %s 个，保留 %s 个。只删有摘要且未改动的托管项；手写的不动。\n' "$removed" "$kept"
   exit 0
 fi
 
-# ---- 预设 -----------------------------------------------------------------
+# ---- 解析来源与预检 --------------------------------------------------------
 case "$SPEC" in
   research)
     SRC_REPO="lllllllama/RigorPilot-Skills"
@@ -119,33 +292,47 @@ case "$SPEC" in
     ;;
 esac
 
-# 仓库名大小写敏感：RigorPilot-Skills 不是 rigorpilot-skills。
+case "$SRC_REPO" in
+  *..*|*[[:space:]]*|*'/'*'/'*|/*|-*|'')
+    die "仓库标识不合法：$SRC_REPO（写成 owner/repo）" ;;
+esac
+printf '%s' "$SRC_REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' \
+  || die "仓库标识不合法：$SRC_REPO（写成 owner/repo）"
+case "$REV" in
+  *[[:space:]]*|-*) die "--rev 不合法：$REV" ;;
+esac
+
 printf '来源：%s\n目标：%s  (%s)\n' "$SRC_REPO" "$SKILL_DIR" "$TARGET_WHO"
 [ -n "$WANT" ] && printf '要装的 Skill：%s\n' "$WANT"
 
-# ---- 取远端 ---------------------------------------------------------------
-command -v git >/dev/null 2>&1 || die "缺 git"
-TMP="$(mktemp -d)" || die "建不了临时目录"
-trap 'rm -rf "$TMP"' EXIT
+# ---- 取远端到临时目录（不碰仓库） ------------------------------------------
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/ccf-init.XXXXXX")" || die "建不了临时目录"
+TMPFILES+=("$TMP")
 
 printf '取远端…\n'
-# 只取 skills/，blob:none + sparse 避免整仓下载。
 if ! timeout 180 git clone --depth 1 --filter=blob:none --sparse \
-      "https://github.com/$SRC_REPO.git" "$TMP/src" >/dev/null 2>&1; then
+      -- "https://github.com/$SRC_REPO.git" "$TMP/src" >/dev/null 2>&1; then
   die "clone 失败：$SRC_REPO（仓库名大小写要准确，网络也可能抖，重试即可）"
 fi
+if [ -n "$REV" ]; then
+  if ! git -C "$TMP/src" fetch --depth 1 origin "$REV" >/dev/null 2>&1 \
+     || ! git -C "$TMP/src" checkout -q --detach FETCH_HEAD >/dev/null 2>&1; then
+    die "取不到固定版本 $SRC_REPO@$REV"
+  fi
+fi
+COMMIT="$(git -C "$TMP/src" rev-parse HEAD)" || die "解析不到远端提交"
 if ! git -C "$TMP/src" sparse-checkout set skills >/dev/null 2>&1; then
-  # 有的仓库 Skill 不在 skills/ 下，退回整仓检出。
   git -C "$TMP/src" sparse-checkout disable >/dev/null 2>&1 || true
 fi
-[ -d "$TMP/src/skills" ] || die "$SRC_REPO 里没有 skills/ 目录"
+SKILLS_SRC="$TMP/src/skills"
+[ -d "$SKILLS_SRC" ] || die "$SRC_REPO 里没有 skills/ 目录"
 
-AVAILABLE="$(find "$TMP/src/skills" -mindepth 1 -maxdepth 2 -name SKILL.md -printf '%h\n' 2>/dev/null \
-  | xargs -r -n1 basename 2>/dev/null | sort -u)"
+AVAILABLE="$(find "$SKILLS_SRC" -mindepth 1 -maxdepth 2 -name SKILL.md -printf '%h\n' 2>/dev/null \
+  | xargs -r -n1 basename 2>/dev/null | LC_ALL=C sort -u)"
 [ -n "$AVAILABLE" ] || die "$SRC_REPO 里没找到任何 SKILL.md"
 
 if [ "$LIST_ONLY" -eq 1 ]; then
-  printf '\n远端可用的 Skill：\n'
+  printf '\n远端可用的 Skill（%s @ %s）：\n' "$SRC_REPO" "${COMMIT:0:12}"
   printf '%s\n' "$AVAILABLE" | sed 's/^/  /'
   exit 0
 fi
@@ -156,68 +343,142 @@ if [ -z "$WANT" ]; then
   WANT="$AVAILABLE"
 fi
 
-# ---- 校验并安装 ------------------------------------------------------------
-mkdir -p "$SKILL_DIR" 2>/dev/null || true
-installed=0
+# ---- 逐项校验 + 暂存 -------------------------------------------------------
+# 先做纯校验，不动目标目录；锁定后再做归属检查与替换。
+declare -a VALID_NAMES=() VALID_SRCS=() VALID_MANIFESTS=()
+declare -A WANT_SET=()
 failed=0
-: >"$TMP/new.state"
-
 for s in $WANT; do
-  src="$(printf '%s\n' "$AVAILABLE" | grep -Fx "$s" || true)"
+  if ! valid_skill_name "$s"; then
+    printf '  ✗ %s：Skill 名不合法\n' "$s"
+    failed=$((failed + 1)); continue
+  fi
+  if [ -n "${WANT_SET[$s]:-}" ]; then continue; fi
+  WANT_SET["$s"]=1
+  src="$(printf '%s\n' "$AVAILABLE" | grep -Fx -- "$s" || true)"
   if [ -z "$src" ]; then
     printf '  ✗ %s：远端没有这个 Skill\n' "$s"
-    failed=$((failed+1)); continue
+    failed=$((failed + 1)); continue
   fi
-  sp="$(find "$TMP/src/skills" -mindepth 1 -maxdepth 2 -name SKILL.md -printf '%h\n' 2>/dev/null \
+  sp="$(find "$SKILLS_SRC" -mindepth 1 -maxdepth 2 -name SKILL.md -printf '%h\n' 2>/dev/null \
         | while IFS= read -r d; do [ "$(basename "$d")" = "$s" ] && printf '%s\n' "$d"; done | head -1)"
-  [ -n "$sp" ] || { printf '  ✗ %s：定位不到目录\n' "$s"; failed=$((failed+1)); continue; }
-
-  # 校验：frontmatter 里的 name 必须和目录名一致，否则装了也点不到。
-  fm_name="$(awk 'NR==1&&/^---[[:space:]]*$/{f=1;next} f&&/^---[[:space:]]*$/{exit} f&&/^name:/{sub(/^name:[[:space:]]*/,"");print;exit}' "$sp/SKILL.md")"
-  if [ -z "$fm_name" ]; then
-    printf '  ✗ %s：SKILL.md 没有 frontmatter name\n' "$s"
-    failed=$((failed+1)); continue
+  [ -n "$sp" ] || { printf '  ✗ %s：定位不到目录\n' "$s"; failed=$((failed + 1)); continue; }
+  if ! validate_skill_dir "$sp" "$s"; then
+    failed=$((failed + 1)); continue
   fi
-  if [ "$fm_name" != "$s" ]; then
-    printf '  ! %s：frontmatter 写的是 %s，与目录名不一致（照装，调用名用 %s）\n' "$s" "$fm_name" "$fm_name"
-  fi
-
-  dst="$SKILL_DIR/$s"
-  if [ "$DRY" -eq 1 ]; then
-    printf '  [dry] cp -a %s -> %s\n' "$sp" "$dst"
-  else
-    if [ -e "$dst" ]; then
-      printf '  ! %s：已存在，覆盖（原内容来自本脚本或手工，自行确认）\n' "$s"
-      rm -rf "$dst"
-    fi
-    cp -a "$sp" "$dst" || { printf '  ✗ %s：复制失败\n' "$s"; failed=$((failed+1)); continue; }
-    printf '  ✓ %s → %s\n' "$s" "$dst"
-  fi
-  printf '%s\n' "$s" >>"$TMP/new.state"
-  installed=$((installed+1))
+  src_manifest="$(manifest_of "$sp" | manifest_json)"
+  VALID_NAMES+=("$s")
+  VALID_SRCS+=("$sp")
+  VALID_MANIFESTS+=("$src_manifest")
 done
 
-# 状态文件：记下装过哪些，--remove 只删这些，手写的不碰。
-if [ "$DRY" -eq 0 ] && [ -s "$TMP/new.state" ]; then
-  { cat "$STATE_FILE" 2>/dev/null || true; cat "$TMP/new.state"; } | sort -u >"$STATE_FILE"
+if [ "$DRY" -eq 0 ] && [ "${#VALID_NAMES[@]}" -gt 0 ]; then
+  # 目标目录只在真正要安装时创建；dry-run 不建。状态文件若存在先验其可读。
+  mkdir -p "$SKILL_DIR" || die "建不了 Skill 目录：$SKILL_DIR"
+  acquire_lock
+  if [ -s "$STATE_FILE" ]; then
+    jq -e 'type=="object" and (.targets|type=="object")' "$STATE_FILE" >/dev/null 2>&1 || die "状态文件损坏：$STATE_FILE"
+  fi
+fi
+
+installed=0
+tmp_state="$(mktemp "${TMPDIR:-/tmp}/ccf-state.XXXXXX")"; TMPFILES+=("$tmp_state")
+if [ -s "$STATE_FILE" ]; then cp -- "$STATE_FILE" "$tmp_state" 2>/dev/null || printf '{"version":1,"targets":{}}\n' >"$tmp_state"; else printf '{"version":1,"targets":{}}\n' >"$tmp_state"; fi
+
+for i in "${!VALID_NAMES[@]}"; do
+  s="${VALID_NAMES[$i]}"
+  sp="${VALID_SRCS[$i]}"
+  src_manifest="${VALID_MANIFESTS[$i]}"
+  dst="$SKILL_DIR/$s"
+
+  if [ -L "$dst" ]; then
+    printf '  ✗ %s：目标是软链，拒绝覆盖（%s）\n' "$s" "$dst"
+    failed=$((failed + 1)); continue
+  fi
+  if [ -e "$dst" ]; then
+    rec="$(state_get_target "$SKILL_REL" | jq -c --arg s "$s" '.[$s] // empty')"
+    if [ -z "$rec" ]; then
+      printf '  ✗ %s：目标已存在但不是本脚本托管的（手写目录），拒绝覆盖：%s\n' "$s" "$dst"
+      failed=$((failed + 1)); continue
+    fi
+    rec_manifest="$(printf '%s' "$rec" | jq -c '.manifest // []')"
+    cur_manifest="$(manifest_of "$dst" | manifest_json)"
+    if [ "$rec_manifest" != "$cur_manifest" ]; then
+      printf '  ✗ %s：目标已被手工修改，拒绝覆盖：%s\n' "$s" "$dst"
+      failed=$((failed + 1)); continue
+    fi
+  fi
+
+  if [ "$DRY" -eq 1 ]; then
+    printf '  [dry] cp -a %s -> %s（commit %s，%s 项清单）\n' \
+      "$sp" "$dst" "${COMMIT:0:12}" "$(printf '%s' "$src_manifest" | jq 'length')"
+    installed=$((installed + 1))
+    continue
+  fi
+
+  # 暂存在同一父目录，校验复制结果后再原子替换
+  staged="$(mktemp -d "$SKILL_DIR/.ccf-stage-XXXXXX")" || { printf '  ✗ %s：建不了暂存目录\n' "$s"; failed=$((failed + 1)); continue; }
+  TMPFILES+=("$staged")
+  if ! cp -a -- "$sp/." "$staged/" 2>/dev/null; then
+    printf '  ✗ %s：复制失败\n' "$s"; failed=$((failed + 1)); continue
+  fi
+  staged_manifest="$(manifest_of "$staged" | manifest_json)"
+  if [ "$staged_manifest" != "$src_manifest" ]; then
+    printf '  ✗ %s：暂存副本与源清单不一致，丢弃\n' "$s"; failed=$((failed + 1)); continue
+  fi
+  if [ -e "$dst" ]; then
+    backup="$SKILL_DIR/.ccf-old-$$-$RANDOM"
+    if ! mv -- "$dst" "$backup" 2>/dev/null; then
+      printf '  ✗ %s：移走旧目录失败，跳过\n' "$s"; failed=$((failed + 1)); continue
+    fi
+    if ! mv -- "$staged" "$dst" 2>/dev/null; then
+      mv -- "$backup" "$dst" 2>/dev/null || true
+      printf '  ✗ %s：替换失败，已还原旧目录\n' "$s"; failed=$((failed + 1)); continue
+    fi
+    rm -rf -- "$backup"
+  else
+    if ! mv -- "$staged" "$dst" 2>/dev/null; then
+      printf '  ✗ %s：放置失败\n' "$s"; failed=$((failed + 1)); continue
+    fi
+  fi
+  printf '  ✓ %s → %s\n' "$s" "$dst"
+  installed=$((installed + 1))
+
+  # 更新状态临时副本（写回在全部成功后原子替换）
+  rel_path="${sp#"$TMP/src"/}"
+  if ! jq --arg t "$SKILL_REL" --arg s "$s" --arg src "$SRC_REPO" \
+     --arg commit "$COMMIT" --arg path "$rel_path" --arg who "$TARGET_WHO" \
+     --argjson manifest "$src_manifest" --arg ts "$(date -Is)" '
+     .targets[$t] = ((.targets[$t] // {}) | .[$s] = {
+       source:$src, commit:$commit, name:$s, path:$path,
+       target:$t, installedAs:$who, installedAt:$ts, manifest:$manifest
+     })
+  ' "$tmp_state" >"${tmp_state}.next" 2>/dev/null || ! mv "${tmp_state}.next" "$tmp_state"; then
+    rm -f "${tmp_state}.next"
+    printf '  ! %s 已安装，但更新归属记录失败；请检查 %s\n' "$s" "$STATE_FILE" >&2
+    failed=$((failed + 1))
+  fi
+done
+
+if [ "$DRY" -eq 0 ] && [ "$installed" -gt 0 ]; then
+  state_write "$tmp_state" || die "写状态文件失败：$STATE_FILE"
 fi
 
 printf '\n装好 %s 个，失败 %s 个。\n' "$installed" "$failed"
 
 # ---- 收尾提示 --------------------------------------------------------------
-if [ "$DRY" -eq 0 ] && [ "$installed" -gt 0 ]; then
+if [ "$installed" -gt 0 ]; then
   cat <<EOF
 
 生效范围：$TARGET_WHO
   Skill 元信息常驻上下文，但只在本仓库目录下加载。换到别的项目就没有了。
 
 下一步二选一（脚本不替你做，和 project-init 一致）：
-  a) 提交进仓库：git add .agents && git commit
-  b) 本仓库忽略：printf '%s\n' '/.agents/skills' '/.ccf-init.state' >> .git/info/exclude
+  a) 提交进仓库：git add $SKILL_REL && git commit
+  b) 本仓库忽略：printf '%s\n' '/$SKILL_REL' '/.ccf-init.state.json' '/.ccf-init.lock' >> .git/info/exclude
 
-要卸载：ccf-init --remove      （只删本脚本装过的）
+要卸载：ccf-init$CLAUDE_FLAG --remove      （只删本脚本装过且未改动的）
 EOF
-  if [ "$failed" -gt 0 ]; then exit 2; fi
 fi
 [ "$failed" -gt 0 ] && exit 3
 exit 0

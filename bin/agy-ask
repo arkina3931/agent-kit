@@ -1,33 +1,38 @@
 #!/usr/bin/env bash
-# agy-ask — 让 Gemini Pro（Antigravity）以只读方式出一份独立方案 / 改文案。
+# agy-ask — 让 Gemini（Antigravity CLI）以只读方式做侦察 / 普查 / 方案 / 文案 / 风险。
 #
 # 干活的永远是主控，这里只问问题：
-#   - 根文件系统只读挂载，仓库写不进去（只读性由内核保证，不靠模型自觉）；
-#   - 命令白名单只放只读命令，读代码、跑 tsc --noEmit 这类检查够了；
-#   - 只给用户原话和必要背景，不给主控草稿，避免锚定偏差。
+#   - bwrap 里只挂必要系统目录 + 只读项目目录 + 本次会话专属的沙箱 HOME；
+#     宿主 HOME 的其他文件、MCP 配置、用户级 Skill/规则都不进沙箱。
+#   - 环境变量清空后只传白名单（代理、locale、PATH 等），不把无关凭据带进去。
+#   - 认证文件按需复制到本次沙箱 HOME，用完即删；缓存与临时目录按会话独立。
+#   - 命令白名单只放只读命令，不跑构建/解释器。
+#   - 模式各自的输出契约只写在这一处，规则文件不再重复骨架。
 #
 # 用法：
 #   agy-ask [选项] <目录> "<任务>"
-#   agy-ask --recon <仓库> "定位实现 X 要改的文件、签名和约束"   # 派活前侦察
-#   agy-ask --census <仓库> "<要改的事实：字段名 / 文案 / 常量 / 行为>"   # 同类一并改普查
+#   agy-ask --recon <仓库> "定位实现 X 要改的文件、签名和约束"
+#   agy-ask --census <仓库> "<要改的事实：字段名 / 文案 / 常量 / 行为>"
 #   agy-ask --copy <目录> "<目标用户 + 任务 + 当前文案>"
+#   agy-ask --risk <目录> "<改动说明>"
 #   agy-ask --resume <conversation_id> <目录> "<追加>"
 #
 # 选项：
-#   --recon           侦察模式：把一条链路讲透（入口、签名、数据结构、状态流转、约束），20–60 行，不给方案
-#   --census          普查模式：列出一个事实在仓库里出现的每一处，不限行数，不给方案
+#   --recon           侦察模式：事实清单，讲透一条链路，不给方案
+#   --census          普查模式：列出一个事实在仓库里出现的每一处，不限行数
 #   --copy            文案模式：改界面 / 产品文案与交互，不评架构
-#   --plan            方案模式（默认）：架构、数据模型、整体改法、头脑风暴
-#   --risk            风险模式：专挑边界漏洞、并发、状态机、安全
+#   --plan            方案模式（默认）：架构、数据模型、整体改法
+#   --risk            风险模式：按触发条件、后果和证据列风险
 #   --model <id>      默认取 models.env 对应 Gemini 槽位（agy models 看全部）
-#   --effort <level>  low|medium|high|xhigh|max，默认 high
+#   --effort <level>  默认取对应槽位；合法档位见 models.env 的 AK_EFFORT_LEVELS
 #   --resume <id>     续上一次的 conversation_id
 #   --timeout <sec>   默认 1800
-#   --bg              后台跑，立刻返回；日志里看结果
+#   --bg              后台跑，立刻返回追踪 ID；完成后写 done 标记
+#   --status <run>    查看后台 run 状态
 #   --raw             只打印回复正文
 #   -h, --help
 #
-# 退出码：0 成功；1 参数或环境错误；2 模型调用失败；3 超时。
+# 退出码：0 成功；1 参数或环境错误；2 模型调用/协议失败；3 超时。
 
 set -uo pipefail
 
@@ -41,6 +46,7 @@ RAW=0
 TIMEOUT=1800
 MODEL_OVERRIDE=""
 EFFORT_OVERRIDE=""
+STATUS_RUN=""
 
 die() { printf 'agy-ask: %s\n' "$*" >&2; exit 1; }
 
@@ -58,6 +64,7 @@ while [ $# -gt 0 ]; do
     --resume) [ $# -ge 2 ] || die "--resume 需要参数"; RESUME="$2"; shift 2 ;;
     --timeout) [ $# -ge 2 ] || die "--timeout 需要参数"; TIMEOUT="$2"; shift 2 ;;
     --bg) BG=1; shift ;;
+    --status) [ $# -ge 2 ] || die "--status 需要参数"; STATUS_RUN="$2"; shift 2 ;;
     --raw) RAW=1; shift ;;
     -h|--help) usage ;;
     -*) die "未知选项 $1（-h 看用法）" ;;
@@ -65,18 +72,31 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+mkdir -p "$STATE" 2>/dev/null || true
+chmod 700 "$STATE" 2>/dev/null || true
+
+if [ -n "$STATUS_RUN" ]; then
+  case "$STATUS_RUN" in */*|.*) die "--status 的 run 不合法" ;; esac
+  if [ -f "$STATE/done-$STATUS_RUN.json" ]; then
+    cat -- "$STATE/done-$STATUS_RUN.json"
+    rc="$(jq -r '.rc // 2' "$STATE/done-$STATUS_RUN.json" 2>/dev/null || echo 2)"
+    [ "${rc:-2}" -eq 0 ] && exit 0 || exit 2
+  fi
+  if ls "$STATE/$STATUS_RUN".* >/dev/null 2>&1; then
+    printf '{"state":"running","runId":"%s","log":"%s"}\n' "$STATUS_RUN" "$STATE/$STATUS_RUN.log"
+    exit 0
+  fi
+  die "找不到 run：$STATUS_RUN"
+fi
+
 # ---- 模型槽位：全部来自 models.env，脚本里不写死任何型号 --------------------
 # shellcheck source=/dev/null
 . "$KIT/lib.sh"
 ak_load_models
 case "$MODE" in
-  copy) ak_slot AK_GEMINI_COPY_MODEL AK_GEMINI_COPY_EFFORT ;;
-  risk) ak_slot AK_GEMINI_RISK_MODEL AK_GEMINI_RISK_EFFORT ;;
-  # 侦察用方案槽位：同样是"读代码 + 理解结构"，档位足够。
-  recon) ak_slot AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT ;;
-  # 普查同样是读代码 + 搜全仓，用方案槽位。
-  census) ak_slot AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT ;;
-  *)    ak_slot AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT ;;
+  copy)   ak_slot AK_GEMINI_COPY_MODEL AK_GEMINI_COPY_EFFORT ;;
+  risk)   ak_slot AK_GEMINI_RISK_MODEL AK_GEMINI_RISK_EFFORT ;;
+  recon|census|plan) ak_slot AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT ;;
 esac
 MODEL="${MODEL_OVERRIDE:-$AK_MODEL}"
 EFFORT="${EFFORT_OVERRIDE:-$AK_EFFORT}"
@@ -86,39 +106,40 @@ FULL_MODEL="$(ak_gemini_id "$MODEL" "$EFFORT")"
 [ $# -eq 2 ] || die "用法：agy-ask [选项] <目录> \"<任务>\""
 DIR="$1"
 TASK="$2"
-
 [ -d "$DIR" ] || die "目录不存在：$DIR"
 DIR="$(cd "$DIR" && pwd)"
+case "$TIMEOUT" in ''|*[!0-9]*) die "--timeout 必须是整数秒" ;; esac
+[ "$TIMEOUT" -ge 1 ] || die "--timeout 至少 1 秒"
 
 command -v agy >/dev/null 2>&1 || die "找不到 agy。确认 Google Antigravity CLI 已登录并在 PATH 里"
-command -v bwrap >/dev/null 2>&1 || die "找不到 bwrap（bubblewrap）。只读沙箱靠它，缺它就别裸跑 agy"
+AGY_BIN="$(command -v agy)"
+command -v bwrap >/dev/null 2>&1 || die "找不到 bwrap（bubblewrap）。沙箱靠它，缺它就别裸跑 agy"
 command -v jq >/dev/null 2>&1 || die "找不到 jq"
 
-mkdir -p "$STATE"
-slug="$(printf '%s' "$TASK" | tr -cs '[:alnum:]' '-' | cut -c1-40 | sed 's/^-//; s/-$//')"
-[ -n "$slug" ] || slug="ask"
-run_id="$(date +%Y%m%d-%H%M%S)-${MODE}-${slug}"
-log="$STATE/${run_id}.log"
+run_id="$(date +%Y%m%d-%H%M%S)-${MODE}-$$-${RANDOM}"
+log="$STATE/$run_id.log"
+done_file="$STATE/done-$run_id.json"
+MINTMP="$(mktemp -d "${TMPDIR:-/tmp}/agent-kit-agy.XXXXXX")" || die "建不了会话临时目录"
+chmod 700 "$MINTMP"
 
-# agy 的档位写在模型 id 末尾，--model 和 --effort 同时给会冲突。
-# 合成已在上面用 ak_gemini_id 做完。
+# --resume 需要上一轮会话；只把 agy-ask 自己的会话存储放进沙箱，不挂宿主其他历史。
+AGY_STORE="$STATE/agy-store"
+mkdir -p "$AGY_STORE/conversations" 2>/dev/null || true
+chmod 700 "$AGY_STORE" "$AGY_STORE/conversations" 2>/dev/null || true
+[ -e "$AGY_STORE/conversation_summaries.db" ] || { ( umask 077; : >"$AGY_STORE/conversation_summaries.db" ) 2>/dev/null || true; }
+[ -e "$AGY_STORE/history.jsonl" ] || { ( umask 077; : >"$AGY_STORE/history.jsonl" ) 2>/dev/null || true; }
+
+# ---- 模式与唯一输出契约 ----------------------------------------------------
+SETTINGS='{"permissions":{"allow":["command(ls*)","command(cat *)","command(head *)","command(tail *)","command(wc *)","command(grep *)","command(rg *)","command(find *)","command(sed -n*)","command(awk *)","command(file *)","command(du *)","command(tree *)","command(git status*)","command(git log*)","command(git diff*)","command(git show*)","command(git grep*)","command(git branch*)","command(git worktree list*)","command(pwd)","command(echo *)","command(date*)","command(python3 --version)","command(node --version)"]}}'
 
 case "$MODE" in
-  copy) ROLE='你在给一个已经写出一版文案的团队做界面文案与交互顾问。你只改文案和交互，不评架构、不写代码。' ;;
-  risk) ROLE='你在给一个已经成型的方案做对抗性评估，专找边界漏洞：并发、状态机、失败重试、权限、数据一致性、不可逆迁移。不要复述方案。' ;;
-  recon) ROLE='你是代码侦察兵。你在给一个按 Token 计费的主控做前期侦察，他读大文件很贵，所以你自己读代码，只交回事实清单。' ;;
-  census) ROLE='你是代码普查员。主控要改一个事实（字段名、文案、常量、行为），你负责找出它在仓库里出现的每一处。漏一处就要多返工一次。' ;;
-  *)    ROLE='你是独立出方案的军师，负责架构选型、数据模型、整体改法、产品方向和头脑风暴。你只看得到任务描述和这个目录里的代码。' ;;
-esac
-
-if [ "$MODE" = "recon" ]; then
-  # 侦察模式：给的是清单，不是报告。主控要拿它去派活，长度和准确性都直接影响成本。
-  PROMPT="$ROLE
+  recon)
+    PROMPT="你是代码侦察兵。主控按 Token 计费，读大文件很贵，所以你自己读代码，只交回事实清单。
 
 硬性要求（违反即视为无效回答）：
 1. 只读。不要创建、修改、删除任何文件。
 2. **只给事实**：文件路径、关键函数签名、调用关系、约束条件。不给方案、不给建议、不评好坏。
-3. **把一条完整链路讲透**：入口、核心函数签名、关键数据结构、状态流转、隐式约束、跨模块依赖。任务小就 20 行左右，跨模块的复杂链路可以到 60 行；超过 60 行先给最关键的 60 行，再列「还有 N 处未展开」。
+3. **把一条完整链路讲透**：入口、核心函数签名、关键数据结构、状态流转、隐式约束、跨模块依赖。按复杂度充分展开，不为了凑行数重复，也不把没核实的推测写成事实。
 4. 路径必须是真的读到的。编一个不存在的路径，下游的 Codex 会白跑一轮。
 5. 用这个格式，每行一条，直接写，不要小标题和客套话：
 
@@ -129,9 +150,9 @@ if [ "$MODE" = "recon" ]; then
 
 任务：
 $TASK"
-elif [ "$MODE" = "census" ]; then
-  # 普查模式：给「同类一并改」的全量清单。侦察是纵向讲透一条链路，普查是横向扫全仓。
-  PROMPT="$ROLE
+    ;;
+  census)
+    PROMPT="你是代码普查员。主控要改一个事实（字段名、文案、常量、行为），你负责找出它在仓库里出现的每一处。漏一处就要多返工一次。
 
 硬性要求（违反即视为无效回答）：
 1. 只读。不要创建、修改、删除任何文件。
@@ -141,21 +162,49 @@ elif [ "$MODE" = "census" ]; then
 5. 用这个格式，不要小标题和客套话：
 
 <文件路径>:<行号>  <原文片段>
-搜索命令：<实际跑过的 rg 命令，每条一行>
+搜索命令：<实际跑过的命令，每条一行>
 没覆盖到：<哪类位置没查，为什么>；都查了写「无」
 推测项：<没确认的事 + 用什么命令能确认>
 
 任务：
 $TASK"
-else
-  PROMPT="$ROLE
+    ;;
+  copy)
+    PROMPT="你在做界面文案与交互顾问。只改文案和交互，不评架构、不写实现建议。
+
+硬性要求（违反即视为无效回答）：
+1. 只读。不要创建、修改、删除任何文件。
+2. 只回答文案与交互：先想清楚这页给谁用、要他做成什么。看不懂、不想做、做完不知道成没成，都算失败。
+3. 说人话，不在界面上讲课。空状态不超过一句。不承诺产品没有的功能。不用缩写和黑话，不打比方，不起新名字。
+4. 一条建议一种改法：原文案 → 新文案 → 为什么。不给三版让主控挑。
+5. 有多个语言文件时逐语言给出一致的改法，指出漏译和不一致。
+6. 用简体中文。不要套通用方案骨架，不要客套话。
+
+任务：
+$TASK"
+    ;;
+  risk)
+    PROMPT="你在做对抗性风险评估，专找会真出事的地方。不要复述方案，不评风格和可读性。
+
+硬性要求（违反即视为无效回答）：
+1. 只读。不要创建、修改、删除任何文件。
+2. 只找会真出事的：并发写同一份状态、状态机漏分支、重试导致重复扣款、权限绕过、不可逆迁移、边界值（空数组、单元素、最大值、负数），以及方案里未写清口径就下结论的地方。
+3. 每条必须写清：触发条件 / 后果 / 证据或文件位置 / 建议确认或补证的方式。给不出触发条件的不写。
+4. 没有发现就写「无」，不要编凑数量。
+5. 用简体中文，结论先行，按风险高低排。不要套通用方案骨架。
+
+任务：
+$TASK"
+    ;;
+  *)
+    PROMPT="你是独立出方案的军师，负责架构选型、数据模型、整体改法、产品方向和头脑风暴。你只看得到任务描述和这个目录里的代码。
 
 硬性要求（违反即视为无效回答）：
 1. 只读。不要创建、修改、删除任何文件。要验证就读代码、读配置、跑只读命令。
 2. 不许编造。你没读到、没验证的事实标成「推测」，并写清读哪个文件、跑哪个命令能确认。不要用「通常」「一般来说」蒙过去。
 3. 只回答这一件事。不扩展需求、不顺手加功能、不写客套话和总结陈词。
 4. 用简体中文。结论先行，按问题复杂度充分展开。
-5. 按这个骨架输出，没内容的小节写「无」：
+5. 按需用下面几个小节，没有内容的小节直接省略，不加多余小标题：
 
 结论
 <核心判断与关键依据>
@@ -174,7 +223,8 @@ else
 
 任务：
 $TASK"
-fi
+    ;;
+esac
 
 # 规则改成仓库级注入后，没跑过 project-init 的目录里 AGY 读不到 GEMINI.md。
 # 只读顾问态仍要守模式 A 的纪律，这里把那份规则补到 prompt 前面。
@@ -186,46 +236,94 @@ if [ ! -f "$DIR/GEMINI.md" ] && [ -f "$KIT/rules/GEMINI.md" ]; then
 $PROMPT"
 fi
 
-# 只读命令白名单：够它自己查代码和跑只读检查，写操作一个都没有。
-SETTINGS='{"permissions":{"allow":["command(ls*)","command(cat *)","command(head *)","command(tail *)","command(wc *)","command(grep *)","command(rg *)","command(find *)","command(sed -n*)","command(awk *)","command(file *)","command(du *)","command(tree *)","command(git status*)","command(git log*)","command(git diff*)","command(git show*)","command(git grep*)","command(git branch*)","command(git worktree list*)","command(pwd)","command(echo *)","command(date*)","command(node --version)","command(npm ls*)","command(python3 -c *)","command(python3 --version)","command(cargo check*)","command(go vet*)"]}}'
+# ---- 本次会话的沙箱 HOME ---------------------------------------------------
+# 只复制模型认证所需的文件与 agy 内置 rg；不带插件配置、MCP 配置、历史与
+# 其他凭据。宿主 HOME 不会整体挂进来。
+SANDBOX_HOME="$MINTMP/home"
+mkdir -p "$SANDBOX_HOME/.gemini/antigravity-cli/cache" \
+         "$SANDBOX_HOME/.gemini/antigravity-cli/conversations" \
+         "$SANDBOX_HOME/.config/antigravity" \
+         "$SANDBOX_HOME/.cache/antigravity/bin" \
+         "$SANDBOX_HOME/.local/share" \
+         "$MINTMP/tmp"
+: >"$SANDBOX_HOME/.gemini/antigravity-cli/conversation_summaries.db"
+: >"$SANDBOX_HOME/.gemini/antigravity-cli/history.jsonl"
+chmod 700 "$SANDBOX_HOME" "$MINTMP/tmp"
 
-# 沙箱：根只读挂载（含 /tmp 和仓库）；只有 ~/.gemini、~/.cache 和专用的临时目录可写。
-# 保留网络，模型调用和查资料都要用。
-MINTMP="/tmp/agent-kit-mintmp/$$"
-mkdir -p "$MINTMP"
-trap 'rm -rf "$MINTMP"' EXIT
+if [ -d "$HOME/.gemini/antigravity-cli" ]; then
+  for f in antigravity-oauth-token antigravity-oauth-token-unified \
+           antigravity-oauth-token-unified-session installation_id; do
+    [ -f "$HOME/.gemini/antigravity-cli/$f" ] && \
+      ( umask 077; cp -- "$HOME/.gemini/antigravity-cli/$f" "$SANDBOX_HOME/.gemini/antigravity-cli/$f" ) || true
+  done
+  [ -f "$HOME/.gemini/antigravity-cli/cache/acp-auth-state.json" ] && \
+    ( umask 077; cp -- "$HOME/.gemini/antigravity-cli/cache/acp-auth-state.json" \
+      "$SANDBOX_HOME/.gemini/antigravity-cli/cache/acp-auth-state.json" ) || true
+fi
+[ -f "$HOME/.config/antigravity/credential-user-scope" ] && \
+  ( umask 077; cp -- "$HOME/.config/antigravity/credential-user-scope" \
+    "$SANDBOX_HOME/.config/antigravity/credential-user-scope" ) || true
+for rgf in "$HOME/.cache/antigravity/bin/"rg_embedded*; do
+  [ -e "$rgf" ] || continue
+  cp -- "$rgf" "$SANDBOX_HOME/.cache/antigravity/bin/" 2>/dev/null || true
+done
+chmod -R go-rwx "$SANDBOX_HOME" 2>/dev/null || true
 
+# 环境变量只传白名单：代理、证书、locale、模型 API key（若用户用 key 而非登录态）。
 sandbox_args() {
-  printf '%s\n' \
-    --ro-bind / / \
-    --dev /dev \
-    --proc /proc \
-    --bind "$MINTMP" "$MINTMP" \
-    --bind "$HOME/.gemini" "$HOME/.gemini" \
-    --chdir "$DIR" \
-    --setenv HOME "$HOME" \
-    --setenv PATH "$PATH" \
-    --setenv TMPDIR "$MINTMP"
-  [ -d "$HOME/.cache" ] && printf '%s\n' --bind "$HOME/.cache" "$HOME/.cache"
+  printf '%s\n' --die-with-parent --unshare-pid --unshare-ipc --unshare-uts --tmpfs / --tmpfs /tmp
+  printf '%s\n' --dir /sandbox-bin
+  printf '%s\n' --ro-bind "$AGY_BIN" /sandbox-bin/agy
+  for sysdir in /usr /lib /lib64 /bin /sbin /etc /opt /nix; do
+    [ -e "$sysdir" ] && printf '%s\n' --ro-bind "$sysdir" "$sysdir"
+  done
+  # resolv.conf 可能是指向 /run/systemd/resolve 的软链；把目标只读带上。
+  local resolv_target
+  resolv_target="$(readlink -f /etc/resolv.conf 2>/dev/null || true)"
+  if [ -n "$resolv_target" ] && [ -e "$resolv_target" ]; then
+    printf '%s\n' --ro-bind "$resolv_target" "$resolv_target"
+  fi
+  printf '%s\n' --proc /proc --dev /dev
+  printf '%s\n' --dir /sandbox --bind "$MINTMP" /sandbox
+  # 会话存储持久化到 kit state（仅 agy-ask 自己用过的会话），支持 --resume；
+  # 其他宿主历史、MCP、插件配置都不进沙箱。
+  printf '%s\n' --bind "$AGY_STORE/conversations" /sandbox/home/.gemini/antigravity-cli/conversations
+  printf '%s\n' --bind "$AGY_STORE/conversation_summaries.db" /sandbox/home/.gemini/antigravity-cli/conversation_summaries.db
+  printf '%s\n' --bind "$AGY_STORE/history.jsonl" /sandbox/home/.gemini/antigravity-cli/history.jsonl
+  printf '%s\n' --ro-bind "$DIR" "$DIR"
+  printf '%s\n' --chdir "$DIR"
+  printf '%s\n' --clearenv
+  printf '%s\n' --setenv HOME /sandbox/home
+  printf '%s\n' --setenv PATH /sandbox-bin:/usr/local/bin:/usr/bin:/bin
+  printf '%s\n' --setenv TMPDIR /sandbox/tmp
+  printf '%s\n' --setenv XDG_CACHE_HOME /sandbox/home/.cache
+  printf '%s\n' --setenv XDG_CONFIG_HOME /sandbox/home/.config
+  printf '%s\n' --setenv XDG_DATA_HOME /sandbox/home/.local/share
+  printf '%s\n' --setenv LANG "${LANG:-C.UTF-8}"
+  printf '%s\n' --setenv LC_ALL "${LC_ALL:-${LANG:-C.UTF-8}}"
+  printf '%s\n' --setenv TERM dumb
+  printf '%s\n' --setenv USER "${USER:-$(id -un 2>/dev/null || printf user)}"
+  printf '%s\n' --setenv LOGNAME "${LOGNAME:-${USER:-user}}"
+  local v
+  for v in http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
+           SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS \
+           GEMINI_API_KEY GOOGLE_API_KEY; do
+    [ -n "${!v:-}" ] && printf '%s\n' --setenv "$v" "${!v}"
+  done
   return 0
 }
 
 run_once() {
-  local -a bargs=()
+  local -a bargs=() cmd=()
   local line
   while IFS= read -r line; do bargs+=("$line"); done < <(sandbox_args)
 
-  # 禁用斜杠命令与 Skill 展开：Skill 正文不会被注入，避免它照着
-  # 「写文件 / 起浏览器」的流程走。元信息仍在上下文里，不是零成本；
-  # bwrap 的内核只读仍是最后一道。前端施工类 Skill 留给 Orca 的 Antigravity worker。
-  #
-  # prompt 走受保护的临时文件（--print=@file），不进 argv：
-  # 规则里可能含私有内容，argv 在本机进程列表里对所有人可见（没有 hidepid 时）。
-  local prompt_file
-  prompt_file="$(mktemp "$MINTMP/prompt.XXXXXX")" || { printf 'agy-ask: 建不了临时文件\n' >&2; return 2; }
-  chmod 600 "$prompt_file"
-  printf '%s' "$PROMPT" >"$prompt_file" || { rm -f "$prompt_file"; printf 'agy-ask: 写不了临时文件\n' >&2; return 2; }
-  local -a cmd=(agy "--print=@$prompt_file"
+  local prompt_host="$MINTMP/tmp/prompt.$$.$RANDOM"
+  ( umask 077; printf '%s' "$PROMPT" >"$prompt_host" ) || { printf 'agy-ask: 写不了临时 prompt\n' >&2; return 2; }
+  local prompt_in_sandbox="/sandbox/tmp/$(basename "$prompt_host")"
+
+  cmd=(agy "--print=@$prompt_in_sandbox"
+    --no-server
     --add-dir "$DIR"
     --model "$FULL_MODEL"
     --output-format json
@@ -234,38 +332,49 @@ run_once() {
     --disable-slash-commands)
   [ -n "$RESUME" ] && cmd+=(--conversation "$RESUME")
 
-  {
-    printf '## agy-ask %s\n' "$run_id"
-    printf '## dir=%s model=%s effort=%s mode=%s resume=%s\n\n' "$DIR" "$FULL_MODEL" "$EFFORT" "$MODE" "${RESUME:-none}"
-    printf '## task\n%s\n' "$TASK"
-  } >"$log"
-
-  timeout --signal=TERM "$TIMEOUT" bwrap "${bargs[@]}" "${cmd[@]}" >"$log.json" 2>"$log.err"
+  (
+    umask 077
+    {
+      printf '## agy-ask %s\n' "$run_id"
+      printf '## dir=%s model=%s effort=%s mode=%s resume=%s\n\n' "$DIR" "$FULL_MODEL" "$EFFORT" "$MODE" "${RESUME:-none}"
+      printf '## task\n%s\n' "$TASK"
+    } >"$log"
+  )
+  ( umask 077; timeout --signal=TERM --kill-after=10 "$TIMEOUT" bwrap "${bargs[@]}" "${cmd[@]}" \
+      >"$log.json" 2>"$log.err" )
   local rc=$?
 
   local reply conv status
-  reply="$(jq -r '.response // empty' "$log.json" 2>/dev/null)"
-  conv="$(jq -r '.conversation_id // empty' "$log.json" 2>/dev/null)"
-  status="$(jq -r '.status // empty' "$log.json" 2>/dev/null)"
+  reply="$(jq -r '.response // empty' "$log.json" 2>/dev/null || true)"
+  conv="$(jq -r '.conversation_id // empty' "$log.json" 2>/dev/null || true)"
+  status="$(jq -r '.status // empty' "$log.json" 2>/dev/null || true)"
 
-  if [ "$rc" -eq 124 ]; then
-    printf '\n## 超时 %ss\n' "$TIMEOUT" >>"$log"
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    ( umask 077; printf '\n## 超时 %ss\n' "$TIMEOUT" >>"$log" )
     printf 'agy-ask: 超时 %ss。日志 %s\n' "$TIMEOUT" "$log" >&2
     return 3
   fi
-
+  if [ "$rc" -ne 0 ]; then
+    ( umask 077; printf '\n## agy 非零退出 rc=%s status=%s\n' "$rc" "${status:-none}" >>"$log" )
+    printf 'agy-ask: agy 调用失败（exit %s），即使有残留回复也不放行。日志 %s\n' "$rc" "$log" >&2
+    tail -c 1500 "$log.err" >&2 2>/dev/null || true
+    return 2
+  fi
   if [ -z "$reply" ]; then
-    {
-      printf '\n## 无回复 status=%s rc=%s\n### stderr\n' "${status:-none}" "$rc"
-      tail -c 2000 "$log.err" 2>/dev/null
-    } >>"$log"
+    ( umask 077; printf '\n## 无回复 status=%s rc=%s\n### stderr\n' "${status:-none}" "$rc" >>"$log" )
     printf 'agy-ask: 没拿到回复。日志 %s\n' "$log" >&2
     return 2
   fi
+  if [ -n "$status" ] && [ "$status" != "SUCCESS" ]; then
+    ( umask 077; printf '\n## 非成功状态 status=%s\n' "$status" >>"$log" )
+    printf 'agy-ask: 模型返回非成功状态 %s。日志 %s\n' "$status" "$log" >&2
+    return 2
+  fi
 
-  {
-    printf '\n## reply（会话 %s）\n%s\n' "${conv:-none}" "$reply"
-  } >>"$log"
+  (
+    umask 077
+    printf '\n## reply（会话 %s）\n%s\n' "${conv:-none}" "$reply" >>"$log"
+  ) || true
 
   if [ "$RAW" -eq 1 ]; then
     printf '%s\n' "$reply"
@@ -276,23 +385,32 @@ run_once() {
   return 0
 }
 
+write_done() {
+  local rc="$1"
+  ( umask 077; jq -nc --arg run "$run_id" --argjson rc "$rc" --arg ts "$(date -Is)" \
+    '{runId:$run, rc:$rc, finishedAt:$ts}' >"$done_file" ) 2>/dev/null || true
+}
+
 if [ "$BG" -eq 1 ]; then
-  # 后台子进程要活过父进程：先把临时目录交给它自己管。
-  # 否则父 shell 退出时 EXIT trap 删掉 MINTMP，子进程写 prompt 文件时目录已没了。
-  bg_mintmp="$MINTMP"
-  bg_prompt_dir_ok=1
   (
-    # 子进程里重设 trap（父的 trap 不会被继承后执行，但目录仍归父删），
-    # 这里显式让子进程在结束时自己清，并把父的 trap 关掉。
+    exec >/dev/null 2>&1
     trap - EXIT
-    trap 'rm -rf "$bg_mintmp"' EXIT
-    run_once >/dev/null 2>&1
+    trap 'rm -rf "$MINTMP"' EXIT
+    run_once
+    rc=$?
+    write_done "$rc"
+    exit "$rc"
   ) &
-  # 父进程不再删这个目录，交给后台子进程。
+  bg_pid=$!
   trap - EXIT
-  printf '已后台派给 Gemini（%s）。日志：%s\n' "$FULL_MODEL" "$log"
+  printf '已受理（后台）：run=%s pid=%s\n' "$run_id" "$bg_pid"
+  printf '日志：%s\n' "$log"
+  printf '状态：agy-ask --status %s\n' "$run_id"
   exit 0
 fi
 
+trap 'rm -rf "$MINTMP"' EXIT
 run_once
-exit $?
+rc=$?
+write_done "$rc"
+exit "$rc"

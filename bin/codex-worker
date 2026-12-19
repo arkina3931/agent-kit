@@ -1,36 +1,41 @@
 #!/usr/bin/env bash
-# codex-worker — 在外部终端 / SSH 里把攻坚任务派给 Codex（direct 通道）。
+# codex-worker — 在外部终端 / SSH 里把任务派给 Codex（direct 通道）。
 #
 # 和 orca-worker 的分工：
 #   - orca-worker   Orca 会话内用；工作树、终端、Diff 面板由 Orca 纳管。
 #   - codex-worker  外部终端 / SSH 用；直接 `codex exec`，没有面板。
 #
-# 所有 `--readonly` 会诊无论在哪都走这里：`codex exec -s read-only` 是内核级只读，
-# Orca 的 worker 没有这个保护。
+# 所有 `--readonly` 会诊无论在哪都走这里：显式 `-s read-only`。
+# 这里不依赖 Codex CLI 的默认权限：沙箱、档位、网络开关都由脚本显式给。
 #
-# 绝不裸跑 `codex exec`：它默认完全访问。这里固定沙箱与档位。
+# 绝不裸跑 `codex exec`。
 #
 # 用法：
 #   codex-worker <工作树> "<任务>"
 #   codex-worker --resume <会话ID> <工作树> "<追加>"
 #   codex-worker --readonly <目录> "<简报>"
+#   codex-worker --status <run_id>
 #
 # 选项：
 #   --model <slug>      默认取 models.env 的 AK_WORKER_MODEL
-#   --effort <level>    low|medium|high|xhigh|max|ultra，默认取 AK_WORKER_EFFORT
-#   --resume <id>       续会话（codex exec resume）
+#   --effort <level>    默认取 AK_WORKER_EFFORT；合法档位见 models.env 的 AK_EFFORT_LEVELS
+#   --resume <id>       续会话（codex exec resume）；校验原工作树/权限/网络未被扩大
 #   --schema <file>     要求 JSON 输出，按这个 schema
 #   --readonly          只读沙箱，用在"评估/调研/审查"这类不该动文件的活
-#   --force-new         同工作树有活跃任务时强制另起（默认拒绝）
-#   --bg                本进程转入后台
+#   --network           显式允许写任务访问外网（默认关闭，只用于限域准备步骤）
+#   --force-new         兼容参数；活跃写锁存在时仍然拒绝，不会并发开第二个写者
+#   --bg                转入后台：只返回已受理和追踪 ID，不假装已经完成
 #   --raw               只打印最后一条消息
-#   --timeout <sec>     默认 5400
+#   --timeout <sec>     默认 5400（续聊默认沿用原预算，不放宽）
+#   --status <run_id>   查看后台 run 是否结束及退出码
 #   -h, --help
 #
 # 环境变量：
 #   AGENT_KIT           默认 ~/.agent-kit
+#   AK_HUMAN_OVERRIDE=1 与交互终端同时给出时，才允许覆盖个别防呆限制
 #
-# 退出码：0 成功；1 参数或环境错误；2 Codex 调用失败；3 超时；4 同工作树已有活跃任务。
+# 退出码：0 成功；1 参数或环境错误；2 Codex 调用失败或结果不合法；3 超时；
+#         4 同工作树已有活跃写者。
 
 set -uo pipefail
 
@@ -40,12 +45,15 @@ AK_PROG="codex-worker"
 RESUME=""
 SCHEMA=""
 SANDBOX="workspace-write"
+NETWORK=0
 BG=0
 RAW=0
 TIMEOUT=5400
+TIMEOUT_SET=0
 MODEL_OVERRIDE=""
 EFFORT_OVERRIDE=""
 FORCE_NEW=0
+STATUS_RUN=""
 
 die() { printf 'codex-worker: %s\n' "$*" >&2; exit 1; }
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
@@ -57,15 +65,37 @@ while [ $# -gt 0 ]; do
     --resume) [ $# -ge 2 ] || die "--resume 需要参数"; RESUME="$2"; shift 2 ;;
     --schema) [ $# -ge 2 ] || die "--schema 需要参数"; SCHEMA="$2"; shift 2 ;;
     --readonly) SANDBOX="read-only"; shift ;;
+    --network) NETWORK=1; shift ;;
     --force-new) FORCE_NEW=1; shift ;;
     --bg) BG=1; shift ;;
     --raw) RAW=1; shift ;;
-    --timeout) [ $# -ge 2 ] || die "--timeout 需要参数"; TIMEOUT="$2"; shift 2 ;;
+    --timeout) [ $# -ge 2 ] || die "--timeout 需要参数"; TIMEOUT="$2"; TIMEOUT_SET=1; shift 2 ;;
+    --status) [ $# -ge 2 ] || die "--status 需要参数"; STATUS_RUN="$2"; shift 2 ;;
     -h|--help) usage ;;
     -*) die "未知选项 $1（-h 看用法）" ;;
     *) break ;;
   esac
 done
+
+mkdir -p "$STATE" 2>/dev/null || true
+chmod 700 "$STATE" 2>/dev/null || true
+command -v jq >/dev/null 2>&1 || die "找不到 jq"
+
+if [ -n "$STATUS_RUN" ]; then
+  case "$STATUS_RUN" in */*|.*) die "--status 的 run_id 不合法" ;; esac
+  done_file="$STATE/done-$STATUS_RUN.json"
+  meta_file="$STATE/meta-$STATUS_RUN.json"
+  if [ -f "$done_file" ]; then
+    cat -- "$done_file"
+    rc="$(jq -r '.rc // 2' "$done_file" 2>/dev/null || echo 2)"
+    [ "${rc:-2}" -eq 0 ] && exit 0 || exit 2
+  fi
+  if [ -f "$meta_file" ]; then
+    printf '{"state":"running","runId":"%s","log":"%s"}\n' "$STATUS_RUN" "$STATE/$STATUS_RUN.log"
+    exit 0
+  fi
+  die "找不到 run：$STATUS_RUN"
+fi
 
 . "$KIT/lib.sh"
 ak_load_models
@@ -74,46 +104,122 @@ MODEL="${MODEL_OVERRIDE:-$AK_MODEL}"
 EFFORT="${EFFORT_OVERRIDE:-$AK_EFFORT}"
 ak_check_effort "$EFFORT" "--effort"
 case "$TIMEOUT" in ''|*[!0-9]*) die "--timeout 必须是整数秒" ;; esac
+[ "$TIMEOUT" -ge 1 ] || die "--timeout 至少 1 秒"
 
 [ $# -eq 2 ] || die "用法：codex-worker [选项] <工作树> \"<任务>\""
 TREE="$1"
 TASK="$2"
-# 简报必须带填好的「判定：」行，规则在 lib.sh 的 ak_has_verdict。--resume 追加和 --readonly 调研不查。
-if [ -z "$RESUME" ] && [ "$SANDBOX" != "read-only" ]; then
-  ak_has_verdict "$TASK" || die "简报缺填好的「判定：」一行，拒绝派出。$AK_VERDICT_HINT
-只读调研或咨询加 --readonly；续聊用 --resume。"
-fi
-
 [ -d "$TREE" ] || die "工作树不存在：$TREE"
 TREE="$(cd "$TREE" && pwd)"
-TREE_HASH="$(printf '%s' "$TREE" | sha1sum | cut -c1-12)"
-command -v codex >/dev/null 2>&1 || die "找不到 codex。确认 Codex CLI 已登录"
-
 if ! git -C "$TREE" rev-parse --git-dir >/dev/null 2>&1; then
   die "$TREE 不是 git 仓库。派活必须在工作树里跑，否则改了什么都看不出来"
 fi
+command -v codex >/dev/null 2>&1 || die "找不到 codex。确认 Codex CLI 已登录"
 if [ -n "$SCHEMA" ]; then
   [ -f "$SCHEMA" ] || die "schema 文件不存在：$SCHEMA"
   SCHEMA="$(cd "$(dirname "$SCHEMA")" && pwd)/$(basename "$SCHEMA")"
 fi
 
-mkdir -p "$STATE"
-slug="$(printf '%s' "$TASK" | tr -cs '[:alnum:]' '-' | cut -c1-40 | sed 's/^-//; s/-$//')"
-[ -n "$slug" ] || slug="task"
-run_id="$(date +%Y%m%d-%H%M%S)-${SANDBOX}-${slug}"
-log="$STATE/${run_id}.log"
-session_file="$STATE/${run_id}.session"
-busy_file="$STATE/active-$TREE_HASH.json"
+# 简报必须带填好的「判定：」行，规则在 lib.sh 的 ak_has_verdict。
+if [ -z "$RESUME" ] && [ "$SANDBOX" != "read-only" ]; then
+  ak_has_verdict "$TASK" || die "简报缺填好的「判定：」一行，拒绝派出。$AK_VERDICT_HINT
+只读调研或咨询加 --readonly；续聊用 --resume。"
+fi
 
-# 同工作树防并发：上一次 codex exec 还活着就不许再派，避免两份改动互相覆盖。
-# 进程退出后锁自然失效，所以这里记 PID 而不是会话 ID。
-if [ "$SANDBOX" = "workspace-write" ] && [ "$FORCE_NEW" -eq 0 ] && [ -f "$busy_file" ]; then
-  busy_pid="$(jq -r '.pid // empty' "$busy_file" 2>/dev/null)"
-  if [ -n "$busy_pid" ] && kill -0 "$busy_pid" 2>/dev/null; then
-    die "这个工作树已经有 Codex 在跑（pid $busy_pid）：$TREE
-  再派一个会在同一目录里并发改代码。等它结束，或确认它已放弃后用 --force-new。"
+TREE_HASH="$(printf '%s' "$TREE" | sha1sum | cut -c1-12)"
+LOCK_DIR="$STATE/locks"
+LOCK_FILE="$LOCK_DIR/$TREE_HASH.lock"
+mkdir -p "$LOCK_DIR" 2>/dev/null || die "建不了锁目录：$LOCK_DIR"
+chmod 700 "$LOCK_DIR" 2>/dev/null || true
+
+# ---- 续聊：核对原会话的工作树、权限、网络与预算，不因续聊放大权限 -------
+SESSION_META=""
+if [ -n "$RESUME" ]; then
+  safe_sid="$(printf '%s' "$RESUME" | tr -c 'A-Za-z0-9_.-' '_')"
+  if [ -f "$STATE/sessions/$safe_sid.json" ]; then
+    SESSION_META="$(cat -- "$STATE/sessions/$safe_sid.json")"
+  else
+    # 兼容旧状态：从已有的 .session 文件找 run_id，再读同 run 的日志头。
+    for sf in "$STATE"/*.session; do
+      [ -f "$sf" ] || continue
+      [ "$(cat -- "$sf" 2>/dev/null)" = "$RESUME" ] || continue
+      rid="$(basename "$sf" .session)"
+      if [ -f "$STATE/meta-$rid.json" ]; then
+        SESSION_META="$(cat -- "$STATE/meta-$rid.json")"
+      elif [ -f "$STATE/$rid.log" ]; then
+        hdr="$(head -n 3 "$STATE/$rid.log" 2>/dev/null | tr '\n' ' ')"
+        m_tree="$(printf '%s' "$hdr" | sed -n 's/.*tree=\([^ ]*\) model=.*/\1/p')"
+        m_model="$(printf '%s' "$hdr" | sed -n 's/.* model=\([^ ]*\) effort=.*/\1/p')"
+        m_effort="$(printf '%s' "$hdr" | sed -n 's/.* effort=\([^ ]*\) sandbox=.*/\1/p')"
+        m_sandbox="$(printf '%s' "$hdr" | sed -n 's/.* sandbox=\([^ ]*\).*/\1/p')"
+        m_net="$(printf '%s' "$hdr" | sed -n 's/.* network=\([^ ]*\).*/\1/p')"
+        [ "$m_net" = "true" ] && m_net_j=true || m_net_j=false
+        if [ -n "$m_tree" ] && [ -n "$m_sandbox" ]; then
+          SESSION_META="$(jq -nc --arg tree "$m_tree" --arg sandbox "$m_sandbox" \
+            --arg model "$m_model" --arg effort "$m_effort" --argjson net "$m_net_j" \
+            '{tree:$tree, sandbox:$sandbox, network:($net == true), model:$model, effort:$effort, timeout:5400}')"
+        fi
+      fi
+      break
+    done
   fi
-  rm -f "$busy_file"
+  if [ -n "$SESSION_META" ]; then
+    m_tree="$(printf '%s' "$SESSION_META" | jq -r '.tree // empty')"
+    m_sandbox="$(printf '%s' "$SESSION_META" | jq -r '.sandbox // empty')"
+    m_net="$(printf '%s' "$SESSION_META" | jq -r '.network // false')"
+    m_timeout="$(printf '%s' "$SESSION_META" | jq -r '.timeout // empty')"
+    m_model="$(printf '%s' "$SESSION_META" | jq -r '.model // empty')"
+    m_effort="$(printf '%s' "$SESSION_META" | jq -r '.effort // empty')"
+    [ "$m_tree" = "$TREE" ] || die "续聊工作树与原文会话不一致：原=${m_tree:-未知}，本次=$TREE。拒绝把会话带到另一棵树"
+    if [ -n "$m_sandbox" ] && [ "$m_sandbox" != "$SANDBOX" ]; then
+      die "续聊不能改变沙箱：原会话=$m_sandbox，本次=$SANDBOX。只读会话不能升级成可写，反之也不悄悄改"
+    fi
+    if [ "$m_net" = "true" ] && [ "$NETWORK" -eq 0 ]; then
+      : # 收窄网络权限是允许的
+    elif [ "$m_net" = "false" ] && [ "$NETWORK" -eq 1 ]; then
+      die "续聊不能扩大网络权限：原会话离线，本次加了 --network"
+    fi
+    if [ -n "$m_model" ] && [ "$m_model" != "$MODEL" ]; then
+      die "续聊不能更换型号：原会话=${m_model}，本次=$MODEL"
+    fi
+    if [ -n "$m_effort" ] && [ "$m_effort" != "$EFFORT" ]; then
+      die "续聊不能更换档位：原会话=${m_effort}，本次=$EFFORT"
+    fi
+    if [ "$TIMEOUT_SET" -eq 0 ] && [ -n "$m_timeout" ]; then
+      TIMEOUT="$m_timeout"
+    elif [ "${m_timeout:-0}" -gt 0 ] && [ "$TIMEOUT" -gt "$m_timeout" ]; then
+      die "续聊不能放大时间预算：原会话 ${m_timeout}s，本次 ${TIMEOUT}s"
+    fi
+  else
+    die "找不到会话 $RESUME 的元数据或旧日志，无法核对原工作树、沙箱、网络与预算；拒绝续聊。先 worker-show/查日志确认，或新起一个 worker"
+  fi
+fi
+
+# ---- 写任务：整棵工作树一把写锁，锁覆盖整个写进程生命周期 ----------------
+# 不靠先读 PID 文件再写（并发有 TOCTOU）。flock 由内核在进程退出时释放，
+# 进程若被 SIGKILL，锁也随之消失，不会留下假活跃标记。
+if [ "$SANDBOX" = "workspace-write" ]; then
+  exec 9>>"$LOCK_FILE" || die "打不开写锁：$LOCK_FILE"
+  if ! flock -n 9; then
+    holder="$(cat -- "$LOCK_FILE" 2>/dev/null || true)"
+    printf 'codex-worker: 这个工作树已经有写者在跑：%s\n' "$TREE" >&2
+    [ -n "$holder" ] && printf '  持有者：%s\n' "$holder" >&2
+    printf '  并发写同一目录会互相覆盖。等它结束（或确认其进程已退出、锁已释放）再派；\n' >&2
+    printf '  活性未明时禁止强制新建第二个写者，--force-new 也不会放行。\n' >&2
+    exit 4
+  fi
+fi
+
+run_id="$(date +%Y%m%d-%H%M%S)-$$-${RANDOM}"
+log="$STATE/$run_id.log"
+session_file="$STATE/$run_id.session"
+meta_file="$STATE/meta-$run_id.json"
+done_file="$STATE/done-$run_id.json"
+BRIEF_FILE="$STATE/$run_id.brief.md"
+
+if [ "$SANDBOX" = "workspace-write" ]; then
+  # 锁内写持有者信息，只供诊断；清理由后续持有者覆盖，锁文件不删除。
+  printf 'run=%s pid=%s tree=%s started=%s\n' "$run_id" "$$" "$TREE" "$(date -Is)" >"$LOCK_FILE" 2>/dev/null || true
 fi
 
 BRIEF="你是执行方，不是决策方。任务、接口契约和验收标准都由主控定，你负责把它做对做全。
@@ -123,7 +229,7 @@ BRIEF="你是执行方，不是决策方。任务、接口契约和验收标准�
 2. 只做任务要求的事。不顺手加功能、不顺手改风格、不引入新依赖，除非任务明说。
 3. 每个可验证的改动之后自己跑一次验证（测试、类型检查、脚本、基准）。用实证证明做完了：汇报里写跑过的命令和关键输出，必要时给改动前后对比。没跑就写「未运行」，不写「应该没问题」。
 4. 不要提交、不要推送、不要开 PR。合并前审查和提交都由主控做，你提交了就等于绕过门禁。
-5. 改完直接用中文汇报，控制在 10 行以内，按这个骨架：
+5. 改完直接用中文汇报，结论先行，按需要展开，不写开场白。长证据放文件并给出路径，回复里给摘要：
 
 做了什么
 <改了哪些文件、每个文件一句话>
@@ -137,96 +243,148 @@ BRIEF="你是执行方，不是决策方。任务、接口契约和验收标准�
 任务：
 $TASK"
 
-BRIEF_FILE="$STATE/${run_id}.brief.md"
-printf '%s\n' "$BRIEF" >"$BRIEF_FILE"
+( umask 077; printf '%s\n' "$BRIEF" >"$BRIEF_FILE" ) || die "写不了简报：$BRIEF_FILE"
+
+write_meta() {
+  local pid="$1" resume_of="${2:-}"
+  (
+    umask 077
+    jq -nc --arg run "$run_id" --arg tree "$TREE" --arg sandbox "$SANDBOX" \
+      --argjson network "$NETWORK" --arg model "$MODEL" --arg effort "$EFFORT" \
+      --argjson timeout "$TIMEOUT" --argjson pid "$pid" --arg resume_of "$resume_of" \
+      --arg ts "$(date -Is)" \
+      '{runId:$run, tree:$tree, sandbox:$sandbox, network:($network == 1),
+        model:$model, effort:$effort, timeout:$timeout, pid:$pid,
+        resumeOf:$resume_of, createdAt:$ts}' >"$meta_file"
+  ) || die "写不了元数据：$meta_file"
+}
+write_meta "$$" "$RESUME"
 
 run_once() {
   local -a cmd
+  local net_bool="false"
+  write_meta "$BASHPID" "$RESUME" >/dev/null 2>&1 || true
+  [ "$NETWORK" -eq 1 ] && net_bool="true"
   if [ -n "$RESUME" ]; then
-    # resume 不接受 -C，靠 cd 进工作树。
     cmd=(codex exec resume "$RESUME"
       -m "$MODEL"
       -c "model_reasoning_effort=$EFFORT"
       -c "sandbox_mode=$SANDBOX"
-      -c "sandbox_workspace_write.network_access=true"
       --json
       -o "$log.last")
+    if [ "$SANDBOX" = "workspace-write" ]; then
+      cmd+=(-c "sandbox_workspace_write.network_access=$net_bool")
+    fi
   else
     cmd=(codex exec
       -C "$TREE"
       -m "$MODEL"
       -s "$SANDBOX"
       -c "model_reasoning_effort=$EFFORT"
-      -c "sandbox_workspace_write.network_access=true"
       --json
       -o "$log.last")
+    if [ "$SANDBOX" = "workspace-write" ]; then
+      cmd+=(-c "sandbox_workspace_write.network_access=$net_bool")
+    fi
   fi
   [ -n "$SCHEMA" ] && cmd+=(--output-schema "$SCHEMA")
   cmd+=("$(cat "$BRIEF_FILE")")
 
-  {
-    printf '## codex-worker %s\n' "$run_id"
-    printf '## tree=%s model=%s effort=%s sandbox=%s resume=%s schema=%s\n\n' \
-      "$TREE" "$MODEL" "$EFFORT" "$SANDBOX" "${RESUME:-none}" "${SCHEMA:-none}"
-    printf '## task\n%s\n\n## events\n' "$TASK"
-  } >"$log"
+  (
+    umask 077
+    {
+      printf '## codex-worker %s\n' "$run_id"
+      printf '## tree=%s model=%s effort=%s sandbox=%s network=%s resume=%s schema=%s\n\n' \
+        "$TREE" "$MODEL" "$EFFORT" "$SANDBOX" "$net_bool" "${RESUME:-none}" "${SCHEMA:-none}"
+      printf '## task\n%s\n\n## events\n' "$TASK"
+    } >"$log"
+  )
 
-  if [ "$SANDBOX" = "workspace-write" ]; then
-    jq -nc --arg pid "$$" --arg tree "$TREE" --arg ts "$(date -Is)" \
-      '{pid:($pid|tonumber), tree:$tree, startedAt:$ts}' >"$busy_file"
-    trap 'rm -f "$busy_file"' EXIT
-  fi
-
-  ( cd "$TREE" && timeout --signal=TERM "$TIMEOUT" "${cmd[@]}" </dev/null ) >"$log.jsonl" 2>"$log.err"
+  # 子进程继承已持有的写锁 fd 9；整个 codex exec 生命周期锁都不放。
+  ( cd "$TREE" && timeout --signal=TERM --kill-after=10 "$TIMEOUT" "${cmd[@]}" </dev/null ) \
+    >"$log.jsonl" 2>"$log.err"
   local rc=$?
 
   local sid
   sid="$(grep -o '"thread_id":"[^"]*"' "$log.jsonl" 2>/dev/null | head -1 | cut -d'"' -f4)"
-  [ -n "$sid" ] && printf '%s\n' "$sid" >"$session_file"
+  if [ -n "$sid" ]; then
+    ( umask 077; printf '%s\n' "$sid" >"$session_file" )
+    safe_sid="$(printf '%s' "$sid" | tr -c 'A-Za-z0-9_.-' '_')"
+    mkdir -p "$STATE/sessions" 2>/dev/null || true
+    write_meta "$BASHPID" "$RESUME" >/dev/null 2>&1 || true
+    ( umask 077; cp -- "$meta_file" "$STATE/sessions/$safe_sid.json" 2>/dev/null || true )
+  fi
 
-  if [ "$rc" -eq 124 ]; then
-    printf '\n## 超时 %ss\n' "$TIMEOUT" >>"$log"
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    ( umask 077; printf '\n## 超时 %ss\n' "$TIMEOUT" >>"$log" )
     printf 'codex-worker: 超时 %ss。日志 %s\n' "$TIMEOUT" "$log" >&2
     return 3
   fi
 
+  # 非零退出就是失败：残留的 $log.last 不能把它洗成成功。
+  if [ "$rc" -ne 0 ]; then
+    ( umask 077; printf '\n## Codex 非零退出 rc=%s\n' "$rc" >>"$log" )
+    printf 'codex-worker: Codex 非零退出（exit %s），即使有残留回复也不放行。日志 %s\n' "$rc" "$log" >&2
+    tail -c 1000 "$log.err" >&2 2>/dev/null || true
+    return 2
+  fi
+
   local last final
-  last="$(cat "$log.last" 2>/dev/null)"
+  last="$(cat "$log.last" 2>/dev/null || true)"
   final="$last"
   if [ -z "$final" ]; then
     final="$(jq -r 'select(.type=="item.completed") | .item | select(.type=="agent_message") | .text' "$log.jsonl" 2>/dev/null | tail -1)"
   fi
-
   if [ -z "$final" ]; then
-    {
-      printf '\n## 无回复 rc=%s\n### stderr\n' "$rc"
-      tail -c 3000 "$log.err" 2>/dev/null
-    } >>"$log"
+    ( umask 077; printf '\n## 无回复 rc=%s\n### stderr\n' "$rc" >>"$log" )
     printf 'codex-worker: Codex 没交回内容。日志 %s\n' "$log" >&2
     return 2
   fi
+  if [ -n "$SCHEMA" ] && ! jq -e . "$log.last" >/dev/null 2>&1; then
+    ( umask 077; printf '\n## schema 输出不是合法 JSON\n' >>"$log" )
+    printf 'codex-worker: 要求 JSON schema 输出，但结果不是合法 JSON。日志 %s\n' "$log" >&2
+    return 2
+  fi
 
-  {
-    printf '\n## reply（会话 %s）\n%s\n' "${sid:-none}" "$final"
-    printf '\n## git 改动清单\n'
-    git -C "$TREE" status --short 2>&1
-  } >>"$log"
+  (
+    umask 077
+    {
+      printf '\n## reply（会话 %s）\n%s\n' "${sid:-none}" "$final"
+      printf '\n## git 改动清单\n'
+      git -C "$TREE" status --short 2>&1
+    } >>"$log"
+  ) || true
 
   if [ "$RAW" -eq 1 ]; then
     printf '%s\n' "$final"
   else
-    printf '\n=== Codex（%s，%s）===\n%s\n=== 交回后由你读 diff、自己跑测试 ===\nGIT=%s\nLOG=%s\nSESSION=%s\n' \
-      "$MODEL" "$EFFORT" "$final" "$TREE" "$log" "${sid:-none}"
+    printf '\n=== Codex（%s %s）===\n%s\n=== 交回后由你读 diff、自己跑测试 ===\nGIT=%s\nLOG=%s\nSESSION=%s\nMETA=%s\n' \
+      "$MODEL" "$EFFORT" "$final" "$TREE" "$log" "${sid:-none}" "$meta_file"
     git -C "$TREE" status --short 2>&1 | sed 's/^/  /'
   fi
   return 0
 }
 
 if [ "$BG" -eq 1 ]; then
-  ( run_once >/dev/null 2>&1 ) &
-  printf '已后台派给 Codex（%s %s，%s）。日志：%s\n' "$MODEL" "$EFFORT" "$SANDBOX" "$log"
+  # 后台：父进程只回「已受理」和追踪 ID，不声称结果已出。
+  # 写锁 fd 9 已由父进程持有并被后台子进程继承，父进程退出后锁仍在子进程手里。
+  (
+    exec >/dev/null 2>&1
+    run_once
+    rc=$?
+    ( umask 077; jq -nc --arg run "$run_id" --argjson rc "$rc" --arg ts "$(date -Is)" \
+      '{runId:$run, rc:$rc, finishedAt:$ts}' >"$done_file" )
+    exit "$rc"
+  ) &
+  bg_pid=$!
+  printf '已受理（后台）：run=%s pid=%s\n' "$run_id" "$bg_pid"
+  printf '日志：%s\n' "$log"
+  printf '状态：codex-worker --status %s\n' "$run_id"
   exit 0
 fi
 
 run_once
-exit $?
+rc=$?
+( umask 077; jq -nc --arg run "$run_id" --argjson rc "$rc" --arg ts "$(date -Is)" \
+  '{runId:$run, rc:$rc, finishedAt:$ts}' >"$done_file" ) || true
+exit "$rc"

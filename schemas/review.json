@@ -4,15 +4,15 @@
     "verdict": {
       "type": "string",
       "enum": ["pass", "block"],
-      "description": "pass when there is no BLOCKER finding; block when there is at least one"
+      "description": "pass when there is no BLOCKER and every previous finding is verified fixed; block otherwise"
     },
     "round": {
       "type": "integer",
-      "description": "which review round this is"
+      "description": "which review round this is (the program overwrites this with the reserved round)"
     },
     "scope": {
       "type": "string",
-      "description": "what was reviewed: the diff range or files"
+      "description": "what was reviewed (the program overwrites this with the exact scope label)"
     },
     "blockers": {
       "type": "integer",
@@ -60,8 +60,32 @@
         "required": ["severity", "title", "where", "trigger", "impact", "fix", "runnable"],
         "additionalProperties": false
       }
+    },
+    "previous": {
+      "type": "array",
+      "description": "one entry per previous-round finding (empty on round 1); every previous finding must be accounted for",
+      "items": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string",
+            "description": "the prior finding reference printed in the brief, e.g. P1"
+          },
+          "status": {
+            "type": "string",
+            "enum": ["fixed", "still_present", "needs_check"],
+            "description": "fixed requires concrete evidence from the current candidate"
+          },
+          "evidence": {
+            "type": "string",
+            "description": "the file/line/command/output that proves the status"
+          }
+        },
+        "required": ["ref", "status", "evidence"],
+        "additionalProperties": false
+      }
     }
   },
-  "required": ["verdict", "round", "scope", "blockers", "nits", "findings"],
+  "required": ["verdict", "round", "scope", "blockers", "nits", "findings", "previous"],
   "additionalProperties": false
 }

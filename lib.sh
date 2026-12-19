@@ -1,22 +1,114 @@
 #!/usr/bin/env bash
-# lib.sh —— 被 bin/ 里的脚本 source。只放两件事：读模型配置，校验槽位。
+# lib.sh —— 被 bin/ 里的脚本 source。放共享的配置读取、槽位解析与 Orca 小工具。
 #
-# 设计原则：配置缺失或为空时**拒绝启动**，绝不静默退回某个内置默认值。
-# 这是整套解耦的关键：悄悄退回默认档位，等于把「显式指定」这件事作废。
+# 设计原则：
+#   1. 配置缺失或为空时**拒绝启动**，绝不静默退回某个内置默认值。
+#   2. models.env 是受信任的控制文件，按受限的 KEY=VALUE 解析，不当作 shell 执行。
+#   3. 槽位映射只写在这里一处，slot / probe / 派活脚本都从这里读，避免各写一份。
 
 AK_ROOT="${AGENT_KIT:-$HOME/.agent-kit}"
 AK_MODELS="${AGENT_KIT_MODELS:-$AK_ROOT/models.env}"
 
 ak_die() { printf '%s: %s\n' "${AK_PROG:-agent-kit}" "$*" >&2; exit 1; }
 
-# 读配置。文件不存在直接失败，不当成"用默认值"。
+# 允许出现在 models.env 里的键。新增键时同步加在这里。
+AK_MODELS_KEYS='AK_EFFORT_LEVELS
+AK_WORKER_MODEL AK_WORKER_EFFORT
+AK_HARD_MODEL AK_HARD_EFFORT
+AK_FRONTEND_MODEL AK_FRONTEND_EFFORT
+AK_WORKER_BACKEND
+AK_ORCA_AGENT AK_ORCA_GEMINI_AGENT
+AK_REVIEW_MODEL AK_REVIEW_EFFORT AK_REVIEW_CRITICAL_EFFORT AK_REVIEW_CRITICAL_PATTERN
+AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT
+AK_GEMINI_COPY_MODEL AK_GEMINI_COPY_EFFORT
+AK_GEMINI_RISK_MODEL AK_GEMINI_RISK_EFFORT'
+
+ak_is_model_key() {
+  local k
+  for k in $AK_MODELS_KEYS; do [ "$k" = "$1" ] && return 0; done
+  return 1
+}
+
+# 读配置：只接受 `KEY=VALUE`（单/双引号或无引号的简单值），拒绝未知字段、
+# 重复键、命令替换、反引号、shell 元字符和可执行表达式。
+# 不 source 文件：即使 models.env 被改坏或换成不可信内容，也不会执行其中的代码。
 ak_load_models() {
   [ -f "$AK_MODELS" ] || ak_die "缺少模型配置：$AK_MODELS
   从模板建一份：cp $AK_ROOT/models.env.example $AK_MODELS"
-  # shellcheck disable=SC1090
-  . "$AK_MODELS" || ak_die "读取失败：$AK_MODELS"
+  [ -r "$AK_MODELS" ] || ak_die "读不了模型配置：$AK_MODELS"
+
+  local _k
+  for _k in $AK_MODELS_KEYS; do unset "$_k" 2>/dev/null || true; done
+
+  local line lineno=0 key val v seen=" "
+  while IFS= read -r line || [ -n "$line" ]; do
+    lineno=$((lineno + 1))
+    line="${line%$'\r'}"
+    # 去掉行首空白后再判断空行/注释
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in ''|'#'*) continue ;; esac
+
+    case "$line" in *=*) ;; *) ak_die "$AK_MODELS:$lineno 不是 KEY=VALUE 格式：$line" ;; esac
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "$key" in
+      ''|*[!A-Za-z0-9_]*) ak_die "$AK_MODELS:$lineno 键名不合法：$key" ;;
+    esac
+    ak_is_model_key "$key" || ak_die "$AK_MODELS:$lineno 未知字段：$key"
+    case "$seen" in
+      *" $key "*) ak_die "$AK_MODELS:$lineno 重复定义：$key" ;;
+    esac
+    seen="$seen$key "
+
+    # 值只取行内一段；引号外不允许行内注释以外的内容
+    val="${val#"${val%%[![:space:]]*}"}"
+    if [[ "$val" == \"* ]]; then
+      if [[ "$val" =~ ^\"([^\"\\\$\`;|&<>()]*)\"[[:space:]]*(#.*)?$ ]]; then
+        v="${BASH_REMATCH[1]}"
+      else
+        ak_die "$AK_MODELS:$lineno $key 的值不是合法的双引号字符串（禁止 \$、反引号、反斜杠转义和 shell 元字符）"
+      fi
+    elif [[ "$val" == \'* ]]; then
+      if [[ "$val" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+        v="${BASH_REMATCH[1]}"
+      else
+        ak_die "$AK_MODELS:$lineno $key 的值不是合法的单引号字符串"
+      fi
+    else
+      # 无引号：只允许字母数字和少量路径/标识符字符，禁止 shell 元字符
+      v="${val%%#*}"
+      v="${v%"${v##*[![:space:]]}"}"
+      if [[ ! "$v" =~ ^[A-Za-z0-9_./:@+-]*$ ]]; then
+        ak_die "$AK_MODELS:$lineno $key 的值含不允许的字符，请加单引号并去掉可执行表达式：$val"
+      fi
+    fi
+    if printf '%s' "$v" | grep -qF -e '$(' -e '`'; then
+      ak_die "$AK_MODELS:$lineno $key 含可执行表达式片段，拒绝加载"
+    fi
+    printf -v "$key" '%s' "$v"
+  done <"$AK_MODELS"
+
   [ -n "${AK_EFFORT_LEVELS:-}" ] || ak_die "$AK_MODELS 里缺 AK_EFFORT_LEVELS"
   return 0
+}
+
+# 槽位名 → 型号变量与档位变量。新增槽位只改这一处。
+ak_slot_names() {
+  printf '%s\n' worker hard frontend review review-critical gemini-plan gemini-copy gemini-risk
+}
+
+ak_slot_vars() {
+  case "$1" in
+    worker)          printf 'AK_WORKER_MODEL AK_WORKER_EFFORT\n' ;;
+    hard)            printf 'AK_HARD_MODEL AK_HARD_EFFORT\n' ;;
+    frontend)        printf 'AK_FRONTEND_MODEL AK_FRONTEND_EFFORT\n' ;;
+    review)          printf 'AK_REVIEW_MODEL AK_REVIEW_EFFORT\n' ;;
+    review-critical) printf 'AK_REVIEW_MODEL AK_REVIEW_CRITICAL_EFFORT\n' ;;
+    gemini-plan)     printf 'AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT\n' ;;
+    gemini-copy)     printf 'AK_GEMINI_COPY_MODEL AK_GEMINI_COPY_EFFORT\n' ;;
+    gemini-risk)     printf 'AK_GEMINI_RISK_MODEL AK_GEMINI_RISK_EFFORT\n' ;;
+    *) return 1 ;;
+  esac
 }
 
 # 取一个槽位。用法：ak_slot <模型变量名> <档位变量名>
@@ -35,25 +127,13 @@ ak_slot() {
   return 0
 }
 
-# 槽位名 → 型号变量与档位变量。orchestration 那层要按名字取槽位，
-# 映射只写在这一处，`slot`、`orca-fanout`、`probe` 都从这里读，避免各写一份。
-ak_slot_vars() {
-  case "$1" in
-    worker)      printf 'AK_WORKER_MODEL AK_WORKER_EFFORT\n' ;;
-    hard)        printf 'AK_HARD_MODEL AK_HARD_EFFORT\n' ;;
-    frontend)    printf 'AK_FRONTEND_MODEL AK_FRONTEND_EFFORT\n' ;;
-    review)      printf 'AK_REVIEW_MODEL AK_REVIEW_EFFORT\n' ;;
-    gemini-plan) printf 'AK_GEMINI_PLAN_MODEL AK_GEMINI_PLAN_EFFORT\n' ;;
-    gemini-copy) printf 'AK_GEMINI_COPY_MODEL AK_GEMINI_COPY_EFFORT\n' ;;
-    gemini-risk) printf 'AK_GEMINI_RISK_MODEL AK_GEMINI_RISK_EFFORT\n' ;;
-    *) return 1 ;;
-  esac
-}
-
 # 按槽位名取型号与档位，结果落在 AK_MODEL / AK_EFFORT。
 ak_slot_by_name() {
-  local vars mvar evar
-  vars="$(ak_slot_vars "$1")" || ak_die "未知槽位 $1（可选：worker frontend review gemini-plan gemini-copy gemini-risk）"
+  local vars mvar evar names
+  if ! vars="$(ak_slot_vars "$1")"; then
+    names="$(ak_slot_names | tr '\n' ' ')"
+    ak_die "未知槽位 $1（可选：${names% }）"
+  fi
   mvar="${vars% *}"
   evar="${vars#* }"
   ak_slot "$mvar" "$evar"
@@ -62,8 +142,10 @@ ak_slot_by_name() {
 # 槽位对应的 Orca agent id。前端和 Gemini 槽位去 Antigravity，其余去 Codex。
 ak_slot_agent() {
   case "$1" in
-    frontend|gemini-*) printf '%s\n' "${AK_ORCA_GEMINI_AGENT:-}" ;;
-    *)                 printf '%s\n' "${AK_ORCA_AGENT:-}" ;;
+    frontend|gemini-plan|gemini-copy|gemini-risk)
+      printf '%s\n' "${AK_ORCA_GEMINI_AGENT:-}" ;;
+    *)
+      printf '%s\n' "${AK_ORCA_AGENT:-}" ;;
   esac
 }
 
@@ -82,10 +164,7 @@ ak_check_effort() {
   ak_die "$src 的档位 '$e' 不合法（可选：$AK_EFFORT_LEVELS）"
 }
 
-# 解析 Orca CLI。
-# Orca 托管终端会注入 ORCA_CLI_COMMAND；外部终端里 Linux 的安装名常是 orca-ide
-# （避免和 GNOME 屏幕阅读器 /usr/bin/orca 撞名）。
-# 顺序：ORCA_CLI_COMMAND → orca → orca-ide。全找不到返回非零。
+# 解析 Orca CLI（ORCA_CLI_COMMAND → orca → orca-ide）。
 ak_orca_bin() {
   local c
   for c in "${ORCA_CLI_COMMAND:-}" orca orca-ide; do
@@ -98,7 +177,7 @@ ak_orca_bin() {
   return 1
 }
 
-# Orca runtime 是否可达。用 `orca status --json` 的 app.running 与 runtime.reachable。
+# Orca runtime 是否可达。
 ak_orca_ready() {
   local bin out
   bin="$(ak_orca_bin)" || return 1
@@ -107,8 +186,34 @@ ak_orca_ready() {
   printf '%s' "$out" | jq -e '.result.app.running == true and .result.runtime.reachable == true' >/dev/null 2>&1
 }
 
+# 调一次 Orca orchestration 并固定 --environment local --json。
+# 用法：ak_orca_orchestration <orca_bin> <timeout_sec> <subcommand...>
+# stdout 永远是原始 JSON，stderr 留给调用方决定。
+ak_orca_orchestration() {
+  local bin="$1" t="$2" out rc
+  shift 2
+  out="$(timeout "$t" "$bin" orchestration "$@" --environment local --json 2>&1)"
+  rc=$?
+  printf '%s\n' "$out"
+  return "$rc"
+}
+
+# 取当前会话围栏绑定的 Run。stdout 输出 runId（可能为空：没有绑定）。
+# 返回 0 表示 Orca 明确答复；非 0 表示查询失败，调用方不得把失败当成「没有绑定」。
+ak_orca_bound_run() {
+  local bin="$1" t="${2:-20}" out rc
+  out="$(ak_orca_orchestration "$bin" "$t" run-current)"
+  rc=$?
+  [ "$rc" -eq 0 ] || { printf 'orca run-current 调用失败（exit %s）：%s\n' "$rc" "$(ak_orca_error "$out")" >&2; return 2; }
+  if ! printf '%s' "$out" | jq -e '.ok == true' >/dev/null 2>&1; then
+    printf 'orca run-current 返回错误：%s\n' "$(ak_orca_error "$out")" >&2
+    return 2
+  fi
+  printf '%s' "$out" | jq -r '.result.runId // empty'
+  return 0
+}
+
 # Gemini 的档位写在模型 id 末尾，所以合起来。
-# 基础名已经带档位后缀时以基础名为准，并检查两者是否打架。
 ak_gemini_id() {
   local m="$1" e="$2"
   case "$m" in
@@ -128,7 +233,7 @@ ak_gemini_id() {
 # ---- 简报的「判定：」行 ----------------------------------------------------
 # orca-worker / codex-worker / orca-fanout 共用这一条规则，只改这里。
 # 合格 = 至少一行「判定：」后面跟着真实内容；占位符 <…> 和填充词不算。
-AK_VERDICT_HINT='判定要写一条命令加通过阈值，例如：判定：pytest -q 全过，且 python bench.py 的 p95 低于 20ms
+AK_VERDICT_HINT='判定要写一条可执行命令加通过阈值，例如：判定：pytest -q 全过，且 python bench.py 的 p95 低于 20ms
 占位符 <…>、TODO / TBD / 待定 / 无 / 略 这类填充词不算。没有客观判据的任务别写成大目标。'
 
 ak_has_verdict() {
@@ -136,8 +241,32 @@ ak_has_verdict() {
   while IFS= read -r v; do
     v="$(sed -E 's/^[[:space:]>*-]*判定[*]{0,2}(:|：)[[:space:]]*//; s/[[:space:]]+$//' <<<"$v")"
     case "$v" in ''|'<'*) continue ;; esac
+    # 占位词、空话不算判定
     grep -qiE '^(todo|tbd|tba|fixme|xxx)([^a-z0-9_]|$)|^(待定|待补|待填)|^(无|略|暂无|同上|见上|n/?a|none|-+|\.{3}|…+)[。.！!]?$' <<<"$v" && continue
-    return 0
+    grep -qiE '^(看起来|看着|感觉|应该|大概|差不多|可以|行|好的|没问题|跑一下|试一下|先跑|看情况)[[:space:][:punct:]，。]*' <<<"$v" && continue
+    # 至少要有可识别的命令/检查标识（ASCII token）和一条可核对的成功条件（数字/比较/通过类词）
+    if printf '%s' "$v" | grep -qE '[A-Za-z][A-Za-z0-9_.-]{2,}' \
+       && printf '%s' "$v" | grep -qE '[0-9]|全过|通过|成功|退出|低于|高于|不超过|等于|一致|无报错|无错误|=|<|>'; then
+      return 0
+    fi
   done < <(grep -E '^[[:space:]>*-]*判定[*]{0,2}(:|：)' <<<"$1")
   return 1
+}
+
+# 唯一的 worker 最终 spec 组装点：orca-worker 直接派活与 orca-fanout 建 Task 共用。
+# 用法：ak_worker_spec <任务简报> <worker|hard|frontend>
+ak_worker_spec() {
+  local msg="$1" role="${2:-worker}"
+  case "$role" in
+    frontend)
+      printf '角色：前端实现态（Orca worker / Antigravity）。遵守仓库根目录 GEMINI.md 的模式 B 边界：\n'
+      printf '只改简报允许的前端目录，不碰后端，不改已冻结契约，不臆造后端字段，不引入未批准依赖。\n\n'
+      ;;
+    *)
+      printf '角色：执行层 worker（Codex）。遵守仓库 AGENTS.md 的共享执行约束：\n'
+      printf '只改简报允许的目录，不碰受保护文件；契约、锁死项与判定以下面简报为准。\n\n'
+      ;;
+  esac
+  printf '%s\n' "$msg"
+  printf '\n%s\n' '验收：用实证证明做完了。汇报的「验证」里写跑过的命令和关键输出（测试结果、基准数字、改动前后对比）；没跑写「未运行」，不写「应该没问题」。'
 }

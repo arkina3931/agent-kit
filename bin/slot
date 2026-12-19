@@ -7,11 +7,9 @@
 #
 # 用法：
 #   slot <槽位>          输出 target JSON
-#   slot <槽位> --model   只输出型号
-#   slot <槽位> --effort  只输出档位
-#   slot --list           列出所有槽位
-#
-# 槽位：worker | frontend | review | gemini-plan | gemini-copy | gemini-risk
+#   slot <槽位> --model  只输出型号
+#   slot <槽位> --effort 只输出档位
+#   slot --list          列出所有槽位
 #
 # 退出码：0 成功；1 配置错误或槽位不存在。
 
@@ -31,13 +29,14 @@ FIELD=""
 case "${1:-}" in
   ""|-h|--help) usage ;;
   --list)
-    printf 'worker       Codex 后端/攻坚（AK_WORKER_*）\n'
-    printf 'hard         攻坚档：重要问题升档（AK_HARD_*）\n'
-    printf 'frontend     AGY 前端实现（AK_FRONTEND_*）\n'
-    printf 'review       Codex 审查（AK_REVIEW_*）\n'
-    printf 'gemini-plan  Gemini 方案（AK_GEMINI_PLAN_*）\n'
-    printf 'gemini-copy  Gemini 文案（AK_GEMINI_COPY_*）\n'
-    printf 'gemini-risk  Gemini 风险（AK_GEMINI_RISK_*）\n'
+    printf 'worker          Codex 后端/日常（AK_WORKER_*）\n'
+    printf 'hard            攻坚档（AK_HARD_*）\n'
+    printf 'frontend        AGY 前端实现（AK_FRONTEND_*）\n'
+    printf 'review          Codex 审查常规档（AK_REVIEW_MODEL / AK_REVIEW_EFFORT）\n'
+    printf 'review-critical Codex 审查深审档（AK_REVIEW_MODEL / AK_REVIEW_CRITICAL_EFFORT）\n'
+    printf 'gemini-plan     Gemini 方案/侦察/普查（AK_GEMINI_PLAN_*）\n'
+    printf 'gemini-copy     Gemini 文案（AK_GEMINI_COPY_*）\n'
+    printf 'gemini-risk     Gemini 风险（AK_GEMINI_RISK_*）\n'
     exit 0
     ;;
   *) SLOT="$1"; shift ;;
@@ -49,9 +48,8 @@ case "${1:-}" in
   *) die "未知参数 $1（-h 看用法）" ;;
 esac
 
-# 映射只在 lib.sh 的 ak_slot_vars 里写一份。这里再抄一遍就会漂移 ——
-# 加新槽位时漏改一边，表现为「slot 说不认识但 orca-worker 能用」。
-ak_slot_by_name "$SLOT" || die "未知槽位 $SLOT（--list 看全部）"
+# 映射只在 lib.sh 的 ak_slot_vars 里写一份，避免漂移。
+ak_slot_by_name "$SLOT"
 
 MODEL="$AK_MODEL"
 EFFORT="$AK_EFFORT"
@@ -61,17 +59,7 @@ case "$FIELD" in
   effort) printf '%s\n' "$EFFORT"; exit 0 ;;
 esac
 
-# 输出 Orca 的 worker 目标：agent + model + effort。
-# Orca 的 worker-start 原生支持 --agent / --model / --effort，不需要再拼 provider options。
-# agent id 取自 models.env；Codex 槽位用 AK_ORCA_AGENT，Gemini 槽位用 AK_ORCA_GEMINI_AGENT。
-case "$SLOT" in
-  frontend|gemini-*)
-    AGENT="${AK_ORCA_GEMINI_AGENT:-antigravity}"
-    ;;
-  *)
-    AGENT="${AK_ORCA_AGENT:-codex}"
-    ;;
-esac
+AGENT="$(ak_slot_agent "$SLOT")"
 [ -n "$AGENT" ] || die "$AK_MODELS 里对应槽位的 Orca agent id 为空"
 jq -nc --arg a "$AGENT" --arg m "$MODEL" --arg e "$EFFORT" \
   '{agent:$a, model:$m, effort:$e}'

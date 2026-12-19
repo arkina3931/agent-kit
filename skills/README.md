@@ -4,10 +4,12 @@
 
 | 目录 | 装到哪 | 作用 |
 |---|---|---|
-| `contract-handoff/` | Claude、Gemini、Codex 三端 | 前后端并行前冻结接口契约的模板 |
-| `grill-local/` | Claude 一端 | 动工前逐轮拷问需求，收尾产出可直接交给 `contract-handoff` 的决策清单 |
+| `contract-handoff/` | Claude、Gemini、Codex 三端 | 前后端并行前冻结接口契约的单一模板 |
+| `grill-local/` | Claude 一端（手动触发） | 动工前只拷问方向/授权/不可逆/预算决策；契约字段另走 `contract-handoff` |
 
 `install.sh` 会把它们软链出去，源码只有这一份。
+
+研究预设里装的两个外部 Skill（`repo-intake-and-plan`、`minimal-run-and-audit`）只当辅助：它们依赖的说明/引用可能超出单个 Skill 目录，安装前要核对固定提交、相对引用和附带脚本是否都在包内，不能凭「装了两个目录」就认定完整研究流程可用。长训练、恢复与科学判定仍由项目自己的检查和预算控制。
 
 `grill-local` 只装主控：它要跟用户来回对话，而 worker 的规矩是「`ask` 完就结束本轮」，
 装到 Codex 上会直接打架。它带 `disable-model-invocation: true`，只能手动触发。
@@ -113,7 +115,7 @@ mv "$HOME/.agents/skills/codebase-design" "$HOME/.codex/skills/"
 | `grilling` / `grill-me` / `grill-with-docs` | **位置不对，不是风险高。** `grilling` 全文 31 行无网络无删除指令，W011 只是对第 28 行「dispatch a sub-agent 去 filesystem 找事实」的通用静态告警。真问题是它要求「逐轮提问、等用户回答、确认后才动工」，而 `rules/CODEX.md` 规定 worker 必须「不轮询、不等待，`ask` 完结束本轮」—— 装到 Codex 会直接打架。同时 `grill-me` / `grill-with-docs` 正文只有一行 `Call the Skill tool with "grilling".`，**装它们而不装 `grilling` 等于装死指针**。需求对齐改由本套件的 `grill-local` 承担（只装主控）。 |
 | `improve-codebase-architecture` | 5.9 KB 的编排壳，正文要求 `xdg-open` 起浏览器写 HTML 报告、spawn 子代理，还依赖上面那个 `domain-modeling` 和 `grilling`。深模块的词汇表已经由 `codebase-design` 提供，不需要这层壳。 |
 | `handoff` / `claude-handoff` | `claude-handoff` 会 `claude --bg` 起后台 agent，与 Orca 的 worker 托管抢活。跨窗口交接用 Orca 的 `orca-worker --resume` / `--read`。 |
-| `git-guardrails-claude-code` | 拦 `git push` / `reset --hard` / `clean -f` / `branch -D`，而 `rules/CLAUDE.md` 明写「提交推送由主控做」。装上主控自己推不上去。且它写 `~/.claude/settings.json`，与本套件「规则按仓库注入」相反。 |
+| `git-guardrails-claude-code` | 拦 `git push` / `reset --hard` / `clean -f` / `branch -D`；本套件里提交/推送只在用户明确授权后由主控执行，这类钩子语义重叠且容易挡掉已授权操作，还写 `~/.claude/settings.json`，与「规则按仓库注入」相反。 |
 | `code-review` | 双轴并行子代理，依赖 issue tracker 和 `/setup-matt-pocock-skills`。与 `codex-review` 的 BLOCKER/NIT 两级 + 两轮上限 + 敏感路径升档是两套判据，同时装着会出两份互不相通的结论，并把刹车绕开。 |
 
 许可：`frontend-design` 是 Apache-2.0；`superpowers` 是 MIT；
@@ -140,12 +142,12 @@ probe
 
 | 类别 | 判据 | 成本 | 阈值 |
 |---|---|---|---|
-| 自动触发类 | frontmatter 里**没有** `disable-model-invocation: true` | 元信息常驻上下文，每轮都在花 Token | 主控超过 **3** 个就 warn |
-| 手动触发类（`+N manual`） | 有 `disable-model-invocation: true` | 只有你敲斜杠时才发生 | 不设阈值 |
+| 自动触发类 | frontmatter 里**没有** `disable-model-invocation: true` | 元信息常驻上下文，每轮都在花 Token | 主控超过 **3** 个就 warn（只告警，不判失败） |
+| 手动触发类（`+N manual`） | 有 `disable-model-invocation: true` | 只有你敲斜杠或明确指令时才发生 | 不设阈值 |
 
 这个区分是必须的：手动类模型不会自己触发，多放几个不改变日常成本，用总数去卡阈值
-会把「想用的时候才用」的 Skill 误判成常驻负担。`grill-local`、`contract-handoff`
-这类就是手动类。
+会把「想用的时候才用」的 Skill 误判成常驻负担。`grill-local` 是手动类；
+`contract-handoff` 没有 `disable-model-invocation`，按自动触发类计入（需常驻元信息）。
 
 主控出现编码 / Git 类，或 Codex 出现 Git 流程类，仍然是风险名单，该回头看一眼。
 

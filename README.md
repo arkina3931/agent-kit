@@ -4,7 +4,7 @@
 
 | 引擎 | 计费 | 位置 | 短板 |
 | --- | --- | --- | --- |
-| Claude Code | **按 Token 计费**（DeepSeek API） | 极薄调度器：侦察派活、跑壳命令、验收、汇报；核心改动的关键文件按需自己精读核验 | 复杂架构判断、视觉审美、UX 文案；读大文件烧钱 |
+| Claude Code | **按 Token 计费**（实际提供商按本机配置） | 极薄调度器：侦察派活、跑壳命令、验收、汇报；核心改动的关键文件按需自己精读核验 | 复杂架构判断、视觉审美、UX 文案；读大文件烧钱 |
 | Gemini Pro | 包月订阅（Antigravity） | 军师 + 侦察兵 + **前端实现**：扫仓库、方案发散、视觉/文案、页面与组件 | 粗心、幻觉最多，会自信地编；后端不可靠 |
 | ChatGPT Pro | 包月订阅（Codex CLI） | 执行层：**后端/算法/排错**，以及**全部代码的合并前审查** | 汇报难读、审美差 |
 
@@ -23,16 +23,18 @@
 ├── bin/
 │   ├── agy-ask           Gemini 只读提问（侦察 / 普查 / 方案 / 文案 / 风险）
 │   ├── orca-worker       Orca 会话内派活（worker-start，工作树由 Orca 纳管）
-│   ├── orca-fanout       一条需求拆成 Task DAG，按依赖并行起多个 worker
+│   ├── orca-fanout       计划文件建 Task DAG，按依赖与空位推进 worker（幂等）
 │   ├── orca-status       当前 Run 里全部 worker / Task / 决策门的一张表（只读）
-│   ├── codex-worker      外部终端派活（codex exec，内核沙箱）
-│   ├── codex-review      合并前分级审查，最多两轮
+│   ├── codex-worker      外部终端派活（codex exec，显式沙箱与写锁）
+│   ├── codex-review      合并前分级审查，最多两轮（按范围审、复审逐项核对）
 │   ├── worktree-new      外部终端单开工作树（Orca 会话内拒绝，交给 Orca）
 │   ├── project-init      按仓库注入三份规则（AGENTS.md / GEMINI.md / CLAUDE.md）
-│   ├── ccf-init          按仓库挂载 Skill（装进 .agents/skills/，给执行层）
-│   ├── rules-lint        规则文字的机器校验（型号、标题、编号、参数），probe 会调用
+│   ├── ccf-init          按仓库挂载 Skill（校验、摘要归属、原子替换）
+│   ├── rules-lint        规则文字的机器校验（型号、标题、编号、参数、相对链接）
 │   ├── slot              把 models.env 的槽位翻译成 agent/model/effort JSON
 │   └── probe             开工前探测：Orca 状态、槽位、脚本是否齐全
+├── tests/                离线自测（假 CLI 回执，不接真实模型/训练）
+├── .ccf-init.state.json  ccf-init 的逐文件摘要与来源记录（按仓库生成，可忽略）
 ├── rules/                规则源文件，由 project-init 注入到各仓库
 │   ├── CLAUDE.md         主控：路由表与调度规则（→ 仓库 CLAUDE.md）
 │   ├── CODEX.md          Codex：后端边界、实验纪律、审查分级（→ 拼进仓库 AGENTS.md）
@@ -80,6 +82,8 @@ AK_REVIEW_CRITICAL_PATTERN='(^|/)(auth|billing|payment|...)'
 `probe` 会调用 `rules-lint`，检查规则、模板、Skill 和 README 里有没有写回型号全名或代称（从 `models.env` 自动取），有就报硬失败。
 所以解耦是被机制守住的，不是靠自觉。
 
+`models.env` 按受限的 `KEY=VALUE` 格式解析，不当作 shell 执行：未知字段、重复键、命令替换、反引号和危险字符会被拒绝；缺项或档位不在阶梯里同样拒绝启动。`models.env.example` 是出厂模板，`models.env` 是本机生效值；换代时改 `models.env` 后跑一次 `probe`。
+
 ### 两档分工：日常档与攻坚档
 
 执行层就两档，比例大约是「九成日常、一成攻坚」：
@@ -115,15 +119,16 @@ review 能用文件名正则判「这块是不是碰钱/权限」，而「这个
 
 ### 敏感路径自动升档
 
-`codex-review` 拿到 `git diff` 的文件名后，用 `AK_REVIEW_CRITICAL_PATTERN` 匹配；
-命中就把档位从 `AK_REVIEW_EFFORT` 换成 `AK_REVIEW_CRITICAL_EFFORT`，
-并把**型号、档位、是否升档、升档原因、命中的文件**一起写进 `.git/agent-kit/review-state.json`。
+`codex-review` 拿到**本次审查范围的实际文件清单**（含未跟踪文件、删除与重命名的旧/新两端）后，用 `AK_REVIEW_CRITICAL_PATTERN` 匹配；
+正则非法会直接报错，不会静默降档。命中就把档位升到 `AK_REVIEW_CRITICAL_EFFORT`，
+并把**请求档位、命中路径、实际档位、是否自动升档、升档原因、候选差异指纹**一起写进 `.git/agent-kit/review-state.json`。
 事后想确认「这次到底是不是深审了」，看状态文件就是审计线索。
 
-`--critical` 手动强制深审，`--effort` 直接覆盖档位。
+`--critical` 手动强制深审，`--effort` 覆盖请求档位；两者都按实际结果分别记录，不会把主动选高档记成自动升级。
 
 **自动升档关不掉 —— 这是故意的。** 有一个 `--no-escalate` 开关，但它只认本人：
 必须同时满足「在交互终端里」和「显式设了 `AK_HUMAN_OVERRIDE=1`」，否则退出码 6。
+`--reset` 和 `--round` 同样有这个限制，Agent 不能自己重置轮次或跳过上限。
 
 ```bash
 # 只有你亲手敲才有用
@@ -142,7 +147,7 @@ AK_HUMAN_OVERRIDE=1 codex-review --no-escalate --base main
 ### agy-ask — 侦察 / 普查 / 方案 / 文案
 
 ```bash
-agy-ask --recon <仓库> "定位实现 X 要改的文件、签名和约束"  # 派活前侦察，一条链路讲透，20–60 行事实
+agy-ask --recon <仓库> "定位实现 X 要改的文件、签名和约束"  # 派活前侦察，讲透一条链路的事实清单
 agy-ask --census <仓库> "<要改的事实>"            # 同类一并改普查，路径:行号 清单，不限行数
 agy-ask <目录> "<用户原话 + 必要背景>"          # 大方案、架构、数据模型
 agy-ask --copy <目录> "<给谁用+要做什么+当前文案>"  # 界面文案与交互
@@ -154,13 +159,16 @@ agy-ask --bg ...                                  # 后台跑
 `--recon` 是给主控省 Token 用的：主控按 Token 计费，读大文件很贵，
 所以派活前先让订阅层的 Gemini 扫一遍，只带回「文件:行号 + 签名 + 约束」的清单。
 
-关键设计：**只读靠内核保证，不靠模型自觉。** 用 `bwrap` 把根文件系统挂成只读，
-只有 `~/.gemini`、`~/.cache` 和一个临时目录可写。实测即使加
-`--dangerously-skip-permissions` 并明确命令它写文件，内核也返回
-`read-only file system`。命令白名单只放只读命令，够它 `rg`、读文件、跑只读检查。
+关键设计：**只读与隔离靠内核和脚本保证，不靠模型自觉。** `bwrap` 只挂载必要的系统目录（只读）、
+**只读的项目目录**和本次会话专属的沙箱 HOME；宿主 HOME 的其他文件、MCP 配置、历史、其他凭据和全局规则都不进沙箱。
+模型认证所需文件按需复制进沙箱、用完即删；环境变量先清空再只传白名单（PATH/locale/代理/证书/模型 API key）。
+缓存与临时目录按会话独立，项目即使加了 `--dangerously-skip-permissions` 也写不进去。
+模型调用仍需要网络：只把代理与必要的模型端点交给沙箱，不传无关的宿主凭据。
+命令白名单只放只读命令，不放构建/解释器。沙箱是跑 `agy-ask` 的硬前提，缺 `bwrap` 直接拒绝启动。
 
 还有一条更重要：**主控不给它自己的草稿。** 两份独立方案放在一起才有互补价值，
 喂了草稿就变成拿自己的答案去问第二个人。
+`agy-ask --bg` 只返回受理回执和追踪 ID（`--status <run>` 查结果），非零退出或非成功状态即使有残留回复也不算成功。
 
 ### 攻坚任务走哪条路
 
@@ -172,6 +180,7 @@ agy-ask --bg ...                                  # 后台跑
 ```bash
 # Orca 会话内（默认 new-child，Orca 自己建工作树）
 orca-worker "<任务+接口+验收>"
+orca-worker --hard "<重要问题升档>"
 orca-worker --current "<只读或轻量任务>"       # 共用当前工作树
 orca-worker --resume <dispatch_id> "<追加>"
 orca-worker --read <dispatch_id>
@@ -184,7 +193,10 @@ codex-worker --readonly <目录> "<简报>"
 ```
 
 型号和档位由脚本从 `models.env` 注入（`orca-worker` 传给 `--model/--effort`，
-`codex-worker` 传给 `codex exec`），不需要手写。
+`codex-worker` 传给 `codex exec`），不需要手写。`orca-worker` 挂已有 Task 时不再另发
+一份 spec：`orca-fanout` 在 `task-create` 前已经生成唯一最终 spec，启动前核对 Run 与 spec 摘要。
+`codex-worker --readonly` 只读；写任务默认禁用外网，确需下载依赖时用显式 `--network` 的准备步骤，
+测试阶段保持离线；同一工作树有写锁时拒绝第二个写者。
 
 `slot worker` 可以单独查看槽位解析结果：
 
@@ -216,14 +228,16 @@ slot --list        # 全部槽位
 
 ```bash
 orca-status                              # 当前 Run 的 worker / Task / 决策门
-orca-status --mail                       # 顺带收未读消息（会标记已读）
+orca-status --mail                       # 顺带 peek 未读消息（不消费邮箱）
 orca-status --all                        # 本机所有 Run 的概况
 orca-status --run <id> --json            # 结构化，给脚本吃
 ```
 
-它**只读**，看一眼不会影响任何 worker。输出的三块分开打，因为
-**Task 是责任、Dispatch 是尝试**，一个 Task 可能换过好几个 worker，
-合成一张表会让人误以为一一对应。
+它**只读**，看一眼不会影响任何 worker。`--mail` 只做 `--peek`，不标记已读、不消费邮箱；
+收到唤醒时由主控按当前协议的说明处理消息。Run 解析顺序是显式 `--run` > 当前围栏绑定 > 本地记录，
+会标明来源；查询失败返回 unknown/非零，不假装空列表，也不据此增派、批准或清理。
+输出把 worker、Task、决策门分开打，因为 **Task 是责任、Dispatch 是尝试**，一个 Task 可能换过
+好几个 worker，合成一张表会让人误以为一一对应。
 
 ### 有依赖的并行：`orca-fanout`
 
@@ -232,35 +246,44 @@ orca-status --run <id> --json            # 结构化，给脚本吃
 
 ```bash
 orca-fanout --example > plan.conf     # 先看模板
-orca-fanout plan.conf --dry-run       # 只建 Task DAG，不起 worker
-orca-fanout plan.conf                 # 建 DAG + 按层并行起 worker
+orca-fanout plan.conf --dry-run       # 本地预览（零写入、不要求 Orca 在线）
+orca-fanout plan.conf --create-only   # 只建（或复用）Run + Task，不起 worker
+orca-fanout plan.conf                 # 建图/恢复原图 + 按空位推进一次
 orca-fanout plan.conf --max-concurrent 2
 ```
 
 ```toml
 [run]
 objective = "实现结算页前后端"
-base-branch = "origin/main"          # 可选：所有工作树同一个起点
+# base-branch = "origin/main"        # 可选：所有工作树同一个起点
 
 [task.backend]
 title  = "结算接口"
-slot   = "worker"                    # worker | frontend
-spec   = "backend.md"                # 相对计划文件
+slot   = "worker"                    # worker | hard | frontend
+spec   = "backend.md"                # 相对计划文件目录，不能越界
 deps   = []
+writes = ["api/", "db/"]             # 可选：写集，冲突会在预览前报错
 
 [task.frontend]
 title  = "结算页 UI"
-slot   = "frontend"                  # 自动切 Antigravity + AK_FRONTEND_*
+slot   = "frontend"                  # 自动切 Antigravity + AK_FRONTEND_* 槽位
 spec   = "frontend.md"
 deps   = ["backend"]                 # 后端没过，这个 Task 不会 ready
+writes = ["frontend/"]
 ```
 
-脚本做四件事：**校验**（依赖必须存在、不能成环、slot 必须认识、spec 文件必须真在）、
-**拓扑分层**（同层并行、层间串行）、**建 Task 并接依赖**（Task 的 `--deps` 只在
-create 阶段收，所以按层建，保证依赖的 ID 已经存在）、**按层起 worker**。
+脚本分三步：**本地校验**（未知字段、重复任务、未闭合引号、未知依赖、环、越界 spec、
+`review`/`gemini-*` 等未实现槽位、无先后依赖却写集冲突，全部提前报错；计划只声明数据，不执行命令）、
+**按计划摘要建图或恢复原图**（同一份计划重复执行复用 Run/Task，不重复建；建 Task 前组装唯一最终 spec 并记录摘要）、
+**推进一次**（查询 ready / 活跃 / 上游完成与本地验收记录，按 `--max-concurrent` 减空位补派；
+不等待下游，未派出的列 pending，下次唤醒继续；启动失败的节点标为待对账，不自动重派）。
+
+> Orca 的 Task `completed` 不等于验收通过：下游依赖要求上游 Task 为 `completed`，且若存在
+> `state/orca/acceptance/<task_id>.json`，还必须 `.passed == true` 才放行；该记录由独立验证流程写入，
+> 与 Orca 原生结果分开保存。
 
 > 注意：`--deps` 是「建 Task 时」声明，Orca 事后没有改依赖的命令。
-> 想改图就重建 Task，别指望改得动。
+> 想改图就改计划（摘要变化会建新图）或重建 Task，别指望改得动旧 Task。
 
 ### worker 之间的协议
 
@@ -280,12 +303,14 @@ Orca 把「Task 结果」「这次尝试」「进程还活着吗」分成三件�
 | 现象 | 含义 | 该做什么 |
 |---|---|---|
 | `worker_done --outcome failed` | worker 自己报告没做成 | 是结论，**不许**把 Task 改成 completed |
-| `escalation` + `stopReason=exited` | 确认进程退出 | 重派该 Task（`worker-start --retry-of`），或交用户 |
+| `escalation` + `stopReason=exited` | 确认进程退出 | 重派该 Task（`orca-worker --retry-of`），默认沿用原工作树并保留未提交改动，或交用户 |
 | `escalation` + `stopReason=lost` | 不确定是否还活着 | **先 `worker-show`**。原 agent 可能还在跑，贸然重派会变成两个 worker 抢一个工作树 |
 | `liveness=unverifiable` | 查不到活性 | 同上，**不授权**自动重派；把不确定说给用户 |
 
 同一条 `--retry-of` 链上**三次起不来**就熔断（`circuit_broken`），Task 判失败。
 这时不要换 Run／换 Task 绕过去，读回执交给用户。
+Orca 的 `succeeded` 只表示委派做完了；finding、测试结果和下一阶段放行是独立的验收判断，
+本地验收记录（`state/orca/acceptance/`）未通过时下游保持等待。
 
 ### 两条通道的能力边界
 
@@ -303,34 +328,45 @@ Orca 把「Task 结果」「这次尝试」「进程还活着吗」分成三件�
 Run 围栏（`consumer_fenced`）挡住跨 Run 写入时，它先跑一次 `run-use` 迁移围栏；
 迁不过去就停，不假装成功。
 
-`codex-worker` 会拦住同工作树的并发派发：上一个 `codex exec` 还活着时直接拒绝，
-确认它真的死了才用 `--force-new`。Bash 超时杀掉进程后**不要直接重跑**。
+`codex-worker` 用内核 `flock` 持有整棵工作树的写锁（覆盖整个 `codex exec` 生命周期）：
+活跃写锁存在时直接拒绝，`--force-new` 也不会并发放行；进程被杀时锁自动释放，不会留下假活跃标记。
+续聊会核对原工作树、沙箱与网络没有被扩大、时间预算没有被放大。Bash 超时杀掉进程后**不要直接重跑**。
 
 ### codex-review — 合并前的最后一道关
 
 ```bash
-codex-review                       # 审未提交改动
-codex-review --staged              # 只审暂存区
-codex-review --base main           # 审分支改动
+codex-review                       # 审未提交改动（含未跟踪文件）
+codex-review --staged              # 只审暂存区（未暂存/未跟踪会列为未覆盖）
+codex-review --base main           # base 以来的提交 + 当前工作区改动
 codex-review --commit <sha>
-codex-review --critical            # 强制深审档
-codex-review --effort max          # 临时指定档位
+codex-review --critical            # 手动强制深审档
+codex-review --effort max          # 临时指定请求档位
+codex-review --allow-empty         # 仅预批准的无改动任务
+codex-review --json                # stdout 只输出结果 JSON，诊断走 stderr
 ```
 
 关键设计：
 
+- **范围与交付对象一致。** 默认包含未跟踪文件和删除/改名的两端；`--staged`、`--base`、`--commit`
+  明确各自范围，并列出未覆盖的工作区改动。Git 出错、空集和已通过分开：空集默认退出 2，
+  只有预批准无改动才用 `--allow-empty`。
+- **协议校验。** 检查进程退出码、JSON schema、findings 计数与 verdict 一致性、候选差异指纹；
+  矛盾（如 verdict=block 但零 BLOCKER）直接报协议错误，不当作通过。模型轮次与范围由程序赋值。
 - **两级，不是一锅端。** 只有丢数据、算错钱、越权、对外发错消息、能复现的崩溃算
-  `BLOCKER`；风格、命名、抽象层次、防御性检查、「理论上」的并发问题全是 `NIT`，不拦合并。
-- **最多两轮。** 轮次状态记在 `.git/agent-kit/review-state.json`。第二轮还不过就退出码 5，
-  把阻断级原样交给你拍板。这一条是整套流程里最重要的刹车：第三轮开始基本都是第一轮的
-  延伸，边际收益为零，只会卡死上线。
-- **高危自动升档**，正则和两个档位都来自 `models.env`，脚本里不写死。
-  每轮都重算：第 1 轮只改 `util.js` 走常规档，第 2 轮顺手加了 `auth/login.js`，会重新匹配并升档。
+  `BLOCKER`；其余是 `NIT`，不拦合并。审查标准只在 `rules/CODEX.md` 的 review-policy 块维护一份。
+- **首轮独立，复审逐项核对。** 第二轮把上一轮 finding 按 P1.. 编号交给复审；每项必须给出
+  `fixed` / `still_present` / `needs_check` 及证据。旧阻断项缺失、仍存在或拿不出修复证据继续阻断。
+- **最多两轮。** 状态记在 `.git/agent-kit/review-state.json`，轮次在锁内预留、执行在锁外、
+  写回核对所有权；通过后封存。第二轮仍不过退出码 5，把阻断级原样交给你拍板。
+  `--reset` / `--round` 只接受本人终端 + `AK_HUMAN_OVERRIDE=1`。
+- **高危自动升档**，正则和档位都来自 `models.env`；每轮按当次范围重算。
+  请求档位、命中路径、实际档位与理由分开记录，主动 `--critical` 不会记成自动升档。
 - **只读沙箱**，它交回的是判断，不是补丁。
-- **并发安全**。状态文件按 `--absolute-git-dir` 定位，每个 worktree 一份；读改写全程 `flock`。
-  `flock` 的正确写法见 `docs/HISTORY.md`。
+- **并发安全**。状态文件按 `--absolute-git-dir` 定位，每个 worktree 一份；读改写全程 `flock`，
+  日志目录每次独立。`flock` 的正确写法见 `docs/HISTORY.md`。
 
-退出码：`0` 通过，`4` 有 BLOCKER 待修，`5` 两轮未过需人工拍板，`6` `--no-escalate` 被拒。
+退出码：`0` 通过，`2` 参数/Git/调用/协议错误（无可用结论），`3` 超时，
+`4` 有 BLOCKER 待修，`5` 两轮未过需人工拍板，`6` 本人覆盖开关被拒。
 
 ### 两轮没过时，按这个顺序查
 
@@ -375,16 +411,17 @@ codex-review --effort max          # 临时指定档位
 
 1. **新仓库先 `project-init`**：不跑这一步，这个仓库里三端都不会加载工程规范。
 2. **你在 Orca 里只盯一条主线程**（Claude Code）。它是调度器，**不写代码**。
-3. **派活前先侦察**：不清楚涉及哪些文件时，它先 `agy-ask` 扫仓库拿一份 20–60 行的文件、接口与调用链清单。
+3. **派活前先侦察**：不清楚涉及哪些文件时，它先 `agy-ask` 扫仓库拿一份文件、接口与调用链清单（按复杂度展开，不硬凑行数）。
 4. **大方案**：它自己写一版，同时后台 `agy-ask` 让 Gemini 独立出一版，
    然后核实 Gemini 的「推测项」，合成【共识 / 采纳 / 分歧】给你拍板。
 5. **前端和文案**：它先出一版，再用 `agy-ask --copy` 请 Gemini 当顾问改。
    视觉规范和文案定了之后，前端页面/组件/样式用 `orca-worker --frontend` 派给 Antigravity。
 6. **代码改动**：前端用 `orca-worker --frontend`，后端用 `orca-worker`（默认 new-child，
    Orca 自动建树并纳管）；外部终端用 `worktree-new` + `codex-worker`。
-   测试、构建、装依赖、提交由主控执行，但输出只留末尾 30 行。
-7. **一次要并行好几块**：有先后依赖的写 `orca-fanout plan.conf` 建 DAG 再按层起；
-   没依赖的直接连发几个 `orca-worker`。随时 `orca-status` 扫一眼全局，别自己 parse JSON。
+   测试、构建、装依赖由主控执行（输出先留原始退出码，展示留关键部分）；提交、推送、合并各自需要用户授权。
+7. **一次要并行好几块**：有先后依赖的写 `orca-fanout plan.conf` 先 `--dry-run` 看拓扑，
+   再建图/按空位推进；重复执行会复用原图，不重复派发。没依赖的直接连发几个 `orca-worker`。
+   随时 `orca-status` 扫一眼全局，别自己 parse JSON。
 8. **合并前**：`codex-review`。两轮不过就弹给你。
 9. **测试挂了或审查报 BLOCKER**：回派给原 Codex worker（`orca-worker --resume` / `codex-worker --resume`），主控不自己改。
 10. **被纠正过的错**：让 Codex 当场写成类型检查、Linter 规则或守卫测试，而不是往提示词里再堆一句。
@@ -431,17 +468,18 @@ Git 里没有可恢复副本。所以脚本写完文件后只把实况打出来�
 
 ### Orca 下的其他项目配置（可选）
 
-`.worktreeinclude` 也可以放别的每树独立副本的本地配置（`.env`、本地路径配置），
-一行一个字面路径（不支持 glob）。`project-init` 只增删它管的三行，其余行原样保留：
+`.worktreeinclude` 也可以放别的每树独立副本的本地配置，一行一个字面路径（不支持 glob）。
+`project-init` 只增删它管的三行并记录归属，不凭摘要变化改动用户行：
 
 ```text
-.env
-config/local.yaml
+config/check.toml          # 版本化、无秘密的检查配置
 ```
 
-大体积、且多个工作树可以共用的目录（缓存、只读数据集）放进 `orca.yaml` 的
-`worktree.sharedDirectories`。注意 Linux 下它是软链接：不要对共享目录跑 `git add -A`，
-也不要让两个工作树同时往里写。
+不要把含真实值的 `.env` 当可复制示例；秘密走用户授权的注入，不随工作树复制。
+大体积、且多个工作树可以共用的目录（只读数据集、按语义版本分区的缓存）放进 `orca.yaml` 的
+`worktree.sharedDirectories`。注意 Linux 下它是软链接：数据集只读，缓存按语义版本分区，
+输出目录按任务隔离；不要对共享目录跑 `git add -A`，也不要让两个工作树同时往里写。
+`worktree-new` 只复制三份规则文件；项目 Skill 与验证入口请提交进仓库，子工作树里要实测生效。
 
 `~/.claude/settings.json` 里的 Orca hooks 由 Orca 自己维护；如果还有别的工具也写 hooks，
 迁移前后 `diff` 一次，确认是合并而不是覆盖。
@@ -456,8 +494,9 @@ config/local.yaml
 cd <你的仓库>
 ccf-init                    # 装默认预设 research（论文复现的两个）
 ccf-init --list             # 先看远端有哪些
-ccf-init --remove           # 只删本脚本记录过的，手写的不动
-ccf-init --dry-run          # 只看会做什么
+ccf-init --rev <ref>        # 固定到指定分支/标签/提交，并记录解析后的 commit
+ccf-init --remove           # 只删本脚本记录过且摘要未变的内容，手写的不动
+ccf-init --dry-run          # 只校验并预演，不建目标目录、不写状态
 
 ccf-init research           # 写全也一样
 ccf-init owner/repo#skill-a,skill-b     # 指定仓库里的某几个
@@ -479,16 +518,22 @@ ccf-init owner/repo --list              # 只列出，不装
 放进去等于让前端 worker 也背上论文复现流程；而且换项目还甩不掉。
 
 装完落盘的东西要不要进版本库，`ccf-init` 只把实况打出来，加不加 ignore 由你决定，
-理由和 `project-init` 那三份文件一样。卸载只删 `.ccf-init.state` 里记过的条目。
+理由和 `project-init` 那三份文件一样。每个目标端在 `.ccf-init.state.json` 记录来源、固定提交、
+名称、相对路径与逐文件摘要；默认拒绝覆盖非托管或已修改的目录，安装先校验 SKILL.md frontmatter、
+相对引用和软链不越界，再暂存校验、原子替换。卸载前核对归属路径与摘要，证据缺失或被改写就保留。
+旧版 `.ccf-init.state` 只有名字没有摘要，脚本会保留并提示人工核对。
 
 ## 安装
 
-`install.sh` 做四件事：建目录树、**清理旧的全局规则软链**、把 `contract-handoff` Skill
-软链到三端、把 `bin/` 加进 PATH，最后跑一次 `probe`。
-它不写全局规则（那是 `project-init` 按仓库干的事），也不改任何已有文件的内容。
+`install.sh` 建目录树、清理旧的全局规则软链、把私有 Skill 软链到各端，然后跑一次 `probe`。
+它不写全局规则（那是 `project-init` 按仓库干的事），也不覆盖手写目录或指向别处的软链；
+冲突与 probe 失败返回非零。`--dry-run` 是纯预览（不建目录、不 chmod、不改 `~/.bashrc`）；
+PATH 不再隐式修改，需要时显式加 `--with-path`。自定义安装根目录（`AGENT_KIT`）会按实际
+`$KIT/bin` 写入建议与链接。
 
 ```bash
-bash ~/.agent-kit/install.sh
+bash ~/.agent-kit/install.sh --dry-run
+bash ~/.agent-kit/install.sh --with-path
 ```
 
 从旧版本升级时它会移除指向 `~/.agent-kit/rules/` 的全局软链，之后各仓库要重新跑一次
@@ -502,10 +547,13 @@ bash ~/.agent-kit/install.sh
 cd <你的代码仓库> && project-init
 ```
 
-`state/` 是本机调用日志，不在版本库里，`install.sh` 会自己建。`models.env` 进仓库的是出厂
-配置，本机按额度调过之后 `git status` 会显示它已修改，那属正常。
+`state/` 是本机调用日志，不在版本库里，`install.sh` 会自己建。`models.env.example` 是出厂模板，
+`models.env` 是本机生效值；按额度调过之后 `git status` 会显示修改，那属正常。离线自测用
+`bash tests/run-tests.sh`（假 CLI，不调用付费模型、不启动训练）。
 
 ## 唯一需要你注意的坑
 
 `codex-review` 的轮次是按**审查范围**记的，不是按 diff 内容。所以你修完之后再跑就是第 2 轮，
-这是设计如此。如果改到一半换了整个方案，用 `--reset` 从第 1 轮重新开始。
+这是设计如此；通过后该轮封存，新范围从第 1 轮开始。如果改到一半换了整个方案，确实要重来，
+由本人终端加 `AK_HUMAN_OVERRIDE=1` 传 `--reset`（脚本会拒绝非交互终端或没设环境变量的调用）。
+空范围不会静默通过；只有明确批准无改动的任务才传 `--allow-empty`。

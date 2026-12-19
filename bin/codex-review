@@ -1,38 +1,45 @@
 #!/usr/bin/env bash
-# codex-review — 合并前的分级审查，最多两轮。Codex（GPT）默认 Sol high，高危路径自动升 xhigh。
+# codex-review — 合并前的分级审查，最多两轮。只读，只交回判断。
 #
 # 设计要点：
-#   - 审查只读写你自己的仓库，绝不改代码；它交回的是 JSON，不是补丁。
-#   - 只有会丢数据、算错、越权、发错消息、能复现的崩溃才算 BLOCKER，其余一律 NIT，不拦合并。
-#   - 两轮还过不去就停下，把争议点原样交给用户拍板，绝不进入第三轮。
-#   - 轮次状态记在 .git/agent-kit/review-state.json，重跑同一个 base 会累计轮次。
+#   - 审查范围与交付对象一致：未提交（含未跟踪）、暂存区、分支相对 base、单个提交。
+#     范围为空、Git 出错、模型输出自相矛盾都不是「通过」。
+#   - 只有会丢数据、算错、越权、发错消息、能复现的崩溃才算 BLOCKER，其余一律 NIT。
+#   - 首轮独立找问题；复审读取上一轮未关闭项 + 本轮新差异，逐项给出修复证据。
+#   - 最多两轮。轮次与范围由程序赋值；状态和候选差异指纹记在
+#     .git/agent-kit/review-state.json，写回前核对所有权。
+#   - 敏感路径自动升档，正则与档位都来自 models.env；关升档与改轮次只接受本人终端。
 #
 # 用法：
-#   codex-review [选项]                 # 默认审未提交改动
+#   codex-review [选项]                 # 未提交改动（含未跟踪文件）
 #   codex-review --staged               # 只审暂存区
-#   codex-review --base <branch>        # 审 当前分支 vs base 的差异
-#   codex-review --commit <sha>         # 审单个提交
+#   codex-review --base <branch>        # base 以来的提交 + 当前工作区改动
+#   codex-review --commit <sha>         # 只审单个提交
 #   codex-review <目录>                 # 指定仓库，默认当前目录
 #
 # 选项：
-#   --model <slug>      默认取 models.env 的 AK_REVIEW_MODEL
-#   --effort <level>    high|xhigh|max，默认 high；高危路径自动升 xhigh
-#   --critical          本次强制走深审档
-#   --round <n>        1|2，强制指定轮次（默认按状态文件累加）
-#   --reset            清掉该 base 的轮次记录，从第 1 轮重新开始
-#   --json             只输出原始 JSON
+#   --model <slug>      覆盖 models.env 的 AK_REVIEW_MODEL
+#   --effort <level>    覆盖本次请求档位（默认 AK_REVIEW_EFFORT）
+#   --critical          本次手动走深审档
+#   --allow-empty       预先允许无改动（只有明确批准的空任务才用）
+#   --round <n>         强制指定轮次（仅本人终端 + AK_HUMAN_OVERRIDE=1）
+#   --reset             清掉该范围的轮次记录重新开始（仅本人终端 + AK_HUMAN_OVERRIDE=1）
+#   --json              只输出结果 JSON，诊断全部走 stderr
 #   --timeout <sec>     默认 3600
 #   -h, --help
 #
 # 注：还有一个仅供本人使用的开关，故意不写进本帮助。见脚本内 HUMAN_OVERRIDE 段。
 #
-# 退出码：0 通过（无 BLOCKER）；4 有 BLOCKER；5 两轮未过需人工拍板；1/2/3 环境或调用错误。
+# 退出码：0 通过；2 参数/Git/调用/协议错误（未得到可用结论）；3 超时；
+#         4 有 BLOCKER 待修；5 两轮未过需人工拍板；6 本人覆盖开关被拒。
 
 set -uo pipefail
+umask 077
 
 KIT="${AGENT_KIT:-$HOME/.agent-kit}"
 STATE="$KIT/state/codex"
 SCHEMA="$KIT/schemas/review.json"
+RULE_CODEX="$KIT/rules/CODEX.md"
 AK_PROG="codex-review"
 MODE="uncommitted"
 BASE=""
@@ -46,9 +53,26 @@ MODEL_OVERRIDE=""
 EFFORT_OVERRIDE=""
 CRITICAL=0
 NO_ESCALATE=0
+ALLOW_EMPTY=0
 
 die() { printf 'codex-review: %s\n' "$*" >&2; exit 1; }
+protocol() { printf 'codex-review: 协议/调用错误：%s\n' "$*" >&2; exit 2; }
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
+
+human_override_cause() {
+  if [ ! -t 0 ]; then printf '当前不是交互终端'
+  elif [ "${AK_HUMAN_OVERRIDE:-}" != "1" ]; then printf '缺 AK_HUMAN_OVERRIDE=1'
+  else printf ''; fi
+}
+require_human_override() {
+  local why
+  why="$(human_override_cause)"
+  if [ -n "$why" ]; then
+    printf 'codex-review: %s 只接受本人在终端显式调用。被拒原因：%s\n' "$1" "$why" >&2
+    printf '  这是防止 Agent 绕过两轮上限或自动升档的硬机制。\n' >&2
+    exit 6
+  fi
+}
 
 REPO=""
 while [ $# -gt 0 ]; do
@@ -59,43 +83,44 @@ while [ $# -gt 0 ]; do
     --model) [ $# -ge 2 ] || die "--model 需要参数"; MODEL_OVERRIDE="$2"; shift 2 ;;
     --effort) [ $# -ge 2 ] || die "--effort 需要参数"; EFFORT_OVERRIDE="$2"; shift 2 ;;
     --critical) CRITICAL=1; shift ;;
-    # 只有在终端里亲手敲命令的人才能关掉自动升档。总控模型调不到这个口子：
-    # 它要么没有 TTY，要么这个开关根本不在 --help 里（它读不到就不会去猜）。
-    --no-escalate)
-      if [ ! -t 0 ] || [ "${AK_HUMAN_OVERRIDE:-}" != "1" ]; then
-        printf 'codex-review: --no-escalate 只接受本人在终端显式调用。\n' >&2
-        printf '  被拒原因：%s\n' \
-          "$([ ! -t 0 ] && echo '当前不是交互终端' || echo '缺 AK_HUMAN_OVERRIDE=1')" >&2
-        printf '  自动升档是硬机制，Agent 不得自行绕过。要么缩范围，要么照常深审。\n' >&2
-        exit 6
-      fi
-      NO_ESCALATE=1; shift
-      printf 'codex-review: 本人显式关闭了本次自动升档。原因会记进状态文件。\n' >&2
-      ;;
+    --allow-empty) ALLOW_EMPTY=1; shift ;;
     --round) [ $# -ge 2 ] || die "--round 需要参数"; ROUND="$2"; shift 2 ;;
     --reset) RESET=1; shift ;;
     --json) JSON_ONLY=1; shift ;;
     --timeout) [ $# -ge 2 ] || die "--timeout 需要参数"; TIMEOUT="$2"; shift 2 ;;
+    --no-escalate)
+      require_human_override "--no-escalate"
+      NO_ESCALATE=1
+      printf 'codex-review: 本人显式关闭了本次自动升档。原因会记进状态文件。\n' >&2
+      shift
+      ;;
     -h|--help) usage ;;
     -*) die "未知选项 $1（-h 看用法）" ;;
     *) REPO="$1"; shift ;;
   esac
 done
 
+case "$TIMEOUT" in ''|*[!0-9]*) die "--timeout 必须是整数秒" ;; esac
+[ "$TIMEOUT" -ge 1 ] || die "--timeout 至少 1 秒"
+if [ "$RESET" -eq 1 ]; then require_human_override "--reset"; fi
+if [ -n "$ROUND" ]; then
+  require_human_override "--round"
+  case "$ROUND" in ''|*[!0-9]*|0) die "--round 必须是 1..$MAX_ROUNDS" ;; esac
+  [ "$ROUND" -le "$MAX_ROUNDS" ] || die "--round 只能是 1..$MAX_ROUNDS"
+fi
+
 # ---- 模型槽位：全部来自 models.env ----------------------------------------
 # shellcheck source=/dev/null
 . "$KIT/lib.sh"
 ak_load_models
+
 ak_slot AK_REVIEW_MODEL AK_REVIEW_EFFORT
 MODEL="${MODEL_OVERRIDE:-$AK_MODEL}"
-EFFORT="${EFFORT_OVERRIDE:-$AK_EFFORT}"
+REQUESTED_EFFORT="${EFFORT_OVERRIDE:-$AK_EFFORT}"
+ak_check_effort "$REQUESTED_EFFORT" "--effort"
 CRITICAL_EFFORT="${AK_REVIEW_CRITICAL_EFFORT:-}"
 [ -n "$CRITICAL_EFFORT" ] || ak_die "$AK_MODELS 里 AK_REVIEW_CRITICAL_EFFORT 为空。升档是本工具的核心机制，显式写上"
-ak_check_effort "$EFFORT" "--effort"
 ak_check_effort "$CRITICAL_EFFORT" "AK_REVIEW_CRITICAL_EFFORT"
-[ "$CRITICAL" -eq 1 ] && EFFORT="$CRITICAL_EFFORT"
-ESCALATE_REASON="用户 --critical"
-[ "$CRITICAL" -eq 1 ] || ESCALATE_REASON=""
 
 [ -n "$REPO" ] || REPO="$(pwd)"
 [ -d "$REPO" ] || die "目录不存在：$REPO"
@@ -104,266 +129,715 @@ git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "$REPO 不是 git 仓�
 
 command -v codex >/dev/null 2>&1 || die "找不到 codex"
 command -v jq >/dev/null 2>&1 || die "找不到 jq"
+command -v flock >/dev/null 2>&1 || die "找不到 flock（util-linux）。并发保护靠它，装好再用"
+command -v sha256sum >/dev/null 2>&1 || die "找不到 sha256sum"
 [ -f "$SCHEMA" ] || die "缺少 schema：$SCHEMA"
+[ -f "$RULE_CODEX" ] || die "缺少审查标准：$RULE_CODEX"
 
-mkdir -p "$STATE"
+REVIEW_POLICY="$(awk '
+  /<!-- review-policy:start -->/ { f = 1; next }
+  /<!-- review-policy:end -->/ { f = 0; next }
+  f
+' "$RULE_CODEX")"
+[ -n "$REVIEW_POLICY" ] || die "$RULE_CODEX 里缺 <!-- review-policy:start/end --> 审查标准块"
 
-# ---- 圈定审查范围 ---------------------------------------------------------
+# ---- 通用 Git 调用（出错不是空集） ----------------------------------------
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/codex-review.XXXXXX")" || die "建不了临时目录"
+cleanup_tmp() { rm -rf "$TMP_DIR"; }
+trap cleanup_tmp EXIT
+
+run_git_to() { # <out> <err> <git args...>
+  local out="$1" err="$2"; shift 2
+  if ! git -C "$REPO" "$@" >"$out" 2>"$err"; then
+    printf 'codex-review: git 命令失败：git %s\n' "$*" >&2
+    tail -c 2000 "$err" >&2
+    exit 2
+  fi
+}
+
+# 解析 git --name-status -z 输出里的旧/新路径，追加到 NUL 路径清单。
+append_ns_paths() { # <ns_file> <paths_nul_file>
+  local infile="$1" outfile="$2" status p1 p2
+  while IFS= read -r -d '' status; do
+    case "$status" in
+      R*|C*)
+        IFS= read -r -d '' p1 || return 2
+        IFS= read -r -d '' p2 || return 2
+        printf '%s\0%s\0' "$p1" "$p2" >>"$outfile" ;;
+      *)
+        IFS= read -r -d '' p1 || return 2
+        printf '%s\0' "$p1" >>"$outfile" ;;
+    esac
+  done <"$infile"
+  return 0
+}
+
+append_nul_to_nl() { # <paths_nul> <paths_nl>
+  local f p
+  : >"$2"
+  while IFS= read -r -d '' p; do printf '%s\n' "$p" >>"$2"; done <"$1"
+}
+append_nul_unique_nl() { # <paths_nul> <paths_nl>
+  local f p
+  : >"$2"
+  [ -f "$1" ] || return 0
+  while IFS= read -r -d '' p; do printf '%s\n' "$p"; done <"$1" | sort -u >"$2"
+}
+
+FILES_NUL="$TMP_DIR/files.nul"; : >"$FILES_NUL"
+DIFF_FILE="$TMP_DIR/diff.patch"; : >"$DIFF_FILE"
+GIT_ERR="$TMP_DIR/git.err"
+: >"$GIT_ERR"
+DIFF_SUBCMD=()
+
+append_plain_nul_paths() { # <paths_nul_file> <out_nul_file>
+  local p
+  while IFS= read -r -d '' p; do
+    [ -n "$p" ] && printf '%s\0' "$p" >>"$2"
+  done <"$1"
+  return 0
+}
+
+append_diff_ok() { # 允许退出码 0 的 diff
+  local rc
+  git -C "$REPO" --no-pager -c color.ui=false "$@" >>"$DIFF_FILE" 2>"$GIT_ERR"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'codex-review: 取 diff 失败：git %s（exit %s）\n' "$*" "$rc" >&2
+    tail -c 2000 "$GIT_ERR" >&2
+    exit 2
+  fi
+}
+
+append_untracked_files() { # <paths_nul_file> <diff_file>
+  local p rc
+  while IFS= read -r -d '' p; do
+    git -C "$REPO" diff --no-index --no-color -- /dev/null "$p" >>"$DIFF_FILE" 2>"$GIT_ERR"
+    rc=$?
+    if [ "$rc" -gt 1 ]; then
+      printf 'codex-review: 取未跟踪文件 diff 失败：%s（exit %s）\n' "$p" "$rc" >&2
+      tail -c 2000 "$GIT_ERR" >&2
+      exit 2
+    fi
+  done <"$1"
+}
+
+UNCOVERED_NL="$TMP_DIR/uncovered.txt"; : >"$UNCOVERED_NL"
+
 case "$MODE" in
   uncommitted)
+    SCOPE_LABEL="未提交改动（含未跟踪文件）"
     if git -C "$REPO" rev-parse --verify HEAD >/dev/null 2>&1; then
       RANGE="HEAD"
-      DIFF_ARGS=(git -C "$REPO" diff HEAD)
-      SCOPE_LABEL="未提交改动（相对 HEAD）"
+      run_git_to "$TMP_DIR/ns" "$GIT_ERR" diff --name-status -z HEAD
+      append_ns_paths "$TMP_DIR/ns" "$FILES_NUL" || protocol "解析未提交改动路径失败"
+      append_diff_ok diff HEAD --
     else
-      RANGE="initial"
-      DIFF_ARGS=(git -C "$REPO" diff --no-index /dev/null .)
-      SCOPE_LABEL="空仓库的未提交改动"
+      EMPTY_TREE="$(git -C "$REPO" hash-object -t tree /dev/null)" || protocol "算不出空树 ID"
+      RANGE="$EMPTY_TREE"
+      run_git_to "$TMP_DIR/ns" "$GIT_ERR" diff --name-status -z "$EMPTY_TREE"
+      append_ns_paths "$TMP_DIR/ns" "$FILES_NUL" || protocol "解析空仓库改动路径失败"
+      append_diff_ok diff "$EMPTY_TREE" --
     fi
+    run_git_to "$TMP_DIR/untracked" "$GIT_ERR" ls-files --others --exclude-standard -z
+    append_plain_nul_paths "$TMP_DIR/untracked" "$FILES_NUL" || protocol "解析未跟踪路径失败"
+    append_untracked_files "$TMP_DIR/untracked" "$DIFF_FILE"
     ;;
   staged)
-    RANGE="staged"
-    DIFF_ARGS=(git -C "$REPO" diff --cached)
     SCOPE_LABEL="暂存区改动"
+    RANGE="staged"
+    run_git_to "$TMP_DIR/ns" "$GIT_ERR" diff --name-status -z --cached
+    append_ns_paths "$TMP_DIR/ns" "$FILES_NUL" || protocol "解析暂存区路径失败"
+    append_diff_ok diff --cached --
+    # 未暂存/未跟踪不属于本次交付，列出来避免误以为都审了
+    : >"$TMP_DIR/other.nul"
+    if git -C "$REPO" rev-parse --verify HEAD >/dev/null 2>&1; then
+      run_git_to "$TMP_DIR/other_ns" "$GIT_ERR" diff --name-status -z
+      append_ns_paths "$TMP_DIR/other_ns" "$TMP_DIR/other.nul" 2>/dev/null || true
+    fi
+    run_git_to "$TMP_DIR/other_untracked" "$GIT_ERR" ls-files --others --exclude-standard -z
+    append_plain_nul_paths "$TMP_DIR/other_untracked" "$TMP_DIR/other.nul" 2>/dev/null || true
+    append_nul_unique_nl "$TMP_DIR/other.nul" "$UNCOVERED_NL"
     ;;
   base)
     git -C "$REPO" rev-parse --verify "$BASE^{commit}" >/dev/null 2>&1 || die "base 不存在：$BASE"
-    RANGE="$(git -C "$REPO" merge-base "$BASE" HEAD 2>/dev/null)...HEAD"
-    DIFF_ARGS=(git -C "$REPO" diff "$RANGE")
-    SCOPE_LABEL="相对 $BASE 的分支改动"
+    git -C "$REPO" rev-parse --verify HEAD >/dev/null 2>&1 || die "当前分支还没有提交，无法与 $BASE 比较"
+    MB="$(git -C "$REPO" merge-base "$BASE" HEAD 2>"$GIT_ERR")" || { printf 'codex-review: 找不到 merge-base(%s, HEAD)\n' "$BASE" >&2; tail -c 1000 "$GIT_ERR" >&2; exit 2; }
+    RANGE="$MB...HEAD"
+    SCOPE_LABEL="相对 $BASE 的已提交改动 + 未提交改动"
+    run_git_to "$TMP_DIR/ns_base" "$GIT_ERR" diff --name-status -z "$MB...HEAD"
+    append_ns_paths "$TMP_DIR/ns_base" "$FILES_NUL" || protocol "解析分支改动路径失败"
+    append_diff_ok diff "$MB...HEAD" --
+    run_git_to "$TMP_DIR/ns_wt" "$GIT_ERR" diff --name-status -z HEAD
+    append_ns_paths "$TMP_DIR/ns_wt" "$FILES_NUL" || protocol "解析工作区改动路径失败"
+    append_diff_ok diff HEAD --
+    run_git_to "$TMP_DIR/untracked" "$GIT_ERR" ls-files --others --exclude-standard -z
+    append_plain_nul_paths "$TMP_DIR/untracked" "$FILES_NUL" || protocol "解析未跟踪路径失败"
+    append_untracked_files "$TMP_DIR/untracked" "$DIFF_FILE"
     ;;
   commit)
     git -C "$REPO" rev-parse --verify "$COMMIT^{commit}" >/dev/null 2>&1 || die "commit 不存在：$COMMIT"
     RANGE="$COMMIT"
-    DIFF_ARGS=(git -C "$REPO" show --format= "$COMMIT")
     SCOPE_LABEL="提交 $COMMIT"
+    run_git_to "$TMP_DIR/ns" "$GIT_ERR" diff-tree --root -r --no-commit-id --name-status -z "$COMMIT"
+    append_ns_paths "$TMP_DIR/ns" "$FILES_NUL" || protocol "解析提交路径失败"
+    append_diff_ok show --format= "$COMMIT" --
+    # 工作区里未包含在这个 commit 的改动，列出来
+    run_git_to "$TMP_DIR/other_ns" "$GIT_ERR" diff --name-status -z HEAD
+    : >"$TMP_DIR/other.nul"
+    append_ns_paths "$TMP_DIR/other_ns" "$TMP_DIR/other.nul" 2>/dev/null || true
+    run_git_to "$TMP_DIR/other_untracked" "$GIT_ERR" ls-files --others --exclude-standard -z
+    append_plain_nul_paths "$TMP_DIR/other_untracked" "$TMP_DIR/other.nul" 2>/dev/null || true
+    append_nul_unique_nl "$TMP_DIR/other.nul" "$UNCOVERED_NL"
     ;;
 esac
 
-DIFF="$("${DIFF_ARGS[@]}" 2>/dev/null)"
-if [ -z "$DIFF" ]; then
-  printf 'codex-review: 没有可审的改动（%s）。\n' "$SCOPE_LABEL"
-  [ "$JSON_ONLY" -eq 1 ] && jq -nc --arg s "$SCOPE_LABEL" \
-    '{verdict:"pass",round:0,scope:$s,blockers:0,nits:0,findings:[]}'
-  exit 0
-fi
-DIFF_LINES="$(printf '%s\n' "$DIFF" | wc -l)"
+FILES_NL="$TMP_DIR/files.txt"
+append_nul_unique_nl "$FILES_NUL" "$FILES_NL"
+FILE_COUNT="$(wc -l <"$FILES_NL" | tr -d ' ')"
+DIFF_BYTES="$(wc -c <"$DIFF_FILE" | tr -d ' ')"
 
-# ---- 高危路径：钱、权限、认证、生产数据 -----------------------------------
-# 敏感路径的正则也在 models.env 里，脚本不写死。
-# 每轮都重新算：第 1 轮只改 util，第 2 轮顺手加了 auth，这里会重新匹配并升档。
-HIGH_RISK_FILES="$(printf '%s\n' "$DIFF" | awk '/^\+\+\+ b\//{print substr($0,7)}' \
-  | grep -Ei "${AK_REVIEW_CRITICAL_PATTERN:-.^}" || true)"
-
-if [ -n "$HIGH_RISK_FILES" ] && [ "$NO_ESCALATE" -eq 1 ]; then
-  # 关掉升档时也要说清"这次本该升档"。否则状态文件看起来像是路径没命中。
-  ESCALATE_REASON="本人显式关闭（本应因敏感路径升档）"
-  printf 'codex-review: 注意 —— 本次改动命中了敏感路径，但升档被本人关闭：\n' >&2
-  printf '%s\n' "$HIGH_RISK_FILES" | sed 's/^/  /' >&2
+if [ "$FILE_COUNT" -eq 0 ] && [ "$DIFF_BYTES" -eq 0 ]; then
+  if [ "$ALLOW_EMPTY" -eq 1 ]; then
+    if [ "$JSON_ONLY" -eq 1 ]; then
+      jq -nc --arg s "$SCOPE_LABEL" \
+        '{verdict:"pass",round:0,scope:$s,blockers:0,nits:0,findings:[],previous:[]}'
+    else
+      printf 'codex-review: 没有可审的改动（%s）；任务事先允许无改动，按通过处理。\n' "$SCOPE_LABEL"
+    fi
+    exit 0
+  fi
+  printf 'codex-review: 没有可审的改动（%s）。\n' "$SCOPE_LABEL" >&2
+  printf '  若任务事先批准无改动，加 --allow-empty；否则检查范围与交付对象是否一致。\n' >&2
+  exit 2
 fi
 
-if [ -n "$HIGH_RISK_FILES" ] && [ "$NO_ESCALATE" -eq 0 ] && [ "$EFFORT" != "$CRITICAL_EFFORT" ]; then
-  EFFORT="$CRITICAL_EFFORT"
-  ESCALATE_REASON="命中敏感路径"
-  printf 'codex-review: 命中了钱/权限/数据的路径，升到 %s：\n' "$CRITICAL_EFFORT" >&2
-  printf '%s\n' "$HIGH_RISK_FILES" | sed 's/^/  /' >&2
+if [ -s "$UNCOVERED_NL" ]; then
+  printf 'codex-review: 本次范围未覆盖以下工作区改动：\n' >&2
+  sed 's/^/  /' "$UNCOVERED_NL" >&2
 fi
+
+# ---- 敏感路径 --------------------------------------------------------------
+PATTERN="${AK_REVIEW_CRITICAL_PATTERN:-}"
+[ -n "$PATTERN" ] || die "$AK_MODELS 里 AK_REVIEW_CRITICAL_PATTERN 为空，敏感路径自动升档会失效"
+# 正则在任何路径上都不匹配时 grep 返回 1（合法）；返回 2 说明正则本身非法。
+printf '' | grep -E "$PATTERN" >/dev/null 2>&1
+rg_rc=$?
+[ "$rg_rc" -le 1 ] || die "AK_REVIEW_CRITICAL_PATTERN 不是合法的扩展正则（grep exit $rg_rc），拒绝在无升档保护下继续"
+
+HR_RAW="$TMP_DIR/high-risk.raw"; : >"$HR_RAW"
+while IFS= read -r -d '' p; do
+  [ -n "$p" ] || continue
+  printf '%s' "$p" | grep -Eiq -- "$PATTERN"
+  grc=$?
+  if [ "$grc" -gt 1 ]; then
+    printf 'codex-review: 敏感路径正则执行出错（grep exit %s）\n' "$grc" >&2
+    exit 2
+  fi
+  [ "$grc" -eq 0 ] && printf '%s\n' "$p" >>"$HR_RAW"
+done <"$FILES_NUL"
+HIGH_RISK_FILES="$(sort -u <"$HR_RAW")"
+HIGH_RISK_JSON="$(printf '%s\n' "$HIGH_RISK_FILES" | jq -Rn '[inputs | select(length > 0)]')"
+
+effort_rank() {
+  local want="$1" i=0 lvl
+  for lvl in $AK_EFFORT_LEVELS; do
+    [ "$lvl" = "$want" ] && { printf '%s\n' "$i"; return 0; }
+    i=$((i + 1))
+  done
+  printf '%s\n' 999
+}
+
+# ---- 升档与实际档位（分开记录请求档位、路径命中、实际档位、理由） ----------
+EFFECTIVE_EFFORT="$REQUESTED_EFFORT"
 ESCALATED=0
-{ [ "$EFFORT" = "$CRITICAL_EFFORT" ] && [ "$NO_ESCALATE" -eq 0 ]; } && ESCALATED=1
-# 本人关掉升档时，状态里必须留痕，否则事后看不出「这次没深审是有人主动关的」。
-[ "$NO_ESCALATE" -eq 1 ] && ESCALATE_REASON="${ESCALATE_REASON:-本人显式关闭自动升档}"
+ESCALATION_REASON=""
+if [ "$CRITICAL" -eq 1 ]; then
+  EFFECTIVE_EFFORT="$CRITICAL_EFFORT"
+  ESCALATION_REASON="用户 --critical（手动指定深审档）"
+elif [ -n "$HIGH_RISK_FILES" ]; then
+  if [ "$NO_ESCALATE" -eq 1 ]; then
+    ESCALATION_REASON="本人显式关闭自动升档（本应因敏感路径升档）"
+  else
+    req_rank="$(effort_rank "$REQUESTED_EFFORT")"
+    crit_rank="$(effort_rank "$CRITICAL_EFFORT")"
+    if [ "$req_rank" -lt "$crit_rank" ]; then
+      EFFECTIVE_EFFORT="$CRITICAL_EFFORT"
+      ESCALATED=1
+      ESCALATION_REASON="命中敏感路径"
+    elif [ "$REQUESTED_EFFORT" != "$CRITICAL_EFFORT" ]; then
+      ESCALATION_REASON="命中敏感路径，但请求档位不低于深审档，未改变"
+    fi
+  fi
+fi
 
-# ---- 轮次 ----------------------------------------------------------------
-# key 只按审查范围算，不含 diff 内容：修完再审是第 2 轮，不重新从第 1 轮开始。
-# 两轮上限靠这个才真的拦得住。
-#
-# 状态按 --absolute-git-dir 定位，每个 worktree 一份，并行派活互不干扰。
-# 但同一个 worktree 里并发跑两次审查仍会读改写打架（实测 8 并发只剩 2 条），
-# 所以所有读改写都在 flock 下做。
-state_file="$(git -C "$REPO" rev-parse --absolute-git-dir)/agent-kit"
-mkdir -p "$state_file"
-state_json="$state_file/review-state.json"
-state_lock="$state_file/review-state.lock"
+# ---- 状态与轮次 ------------------------------------------------------------
+GIT_DIR_ABS="$(git -C "$REPO" rev-parse --absolute-git-dir 2>"$GIT_ERR")" || protocol "取不到 git dir"
+STATE_DIR="$GIT_DIR_ABS/agent-kit"
+mkdir -p "$STATE_DIR" || protocol "建不了状态目录：$STATE_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
+state_json="$STATE_DIR/review-state.json"
+state_lock="$STATE_DIR/review-state.lock"
 key="$(printf '%s|%s|%s' "$MODE" "$RANGE" "$BASE" | tr -cs '[:alnum:]|-' '-')"
 
-command -v flock >/dev/null 2>&1 || die "找不到 flock（util-linux）。并发保护靠它，装好再用"
+mkdir -p "$STATE" || protocol "建不了日志目录：$STATE"
+chmod 700 "$STATE" 2>/dev/null || true
+STAGE="$(mktemp -d "$STATE/.review-reserve.XXXXXX")" || protocol "建不了预留目录"
+cleanup_stage() { rm -rf "$STAGE"; }
+trap 'cleanup_stage; cleanup_tmp' EXIT
 
-# 原子地重置 + 读上一轮次，一次锁内完成。
-# 注意：flock 必须放在「重定向作用在子 shell 上」的位置，即 ( ... ) 9>lock。
-# 写成 f="$( flock 9 ... )" 9>lock 是无效的 —— 命令替换里的 fd 拿不到，
-# flock 会以 Bad file descriptor 静默失败，等于根本没锁。
-prev_tmp="$state_file/.prev-round.$$"
+# 当前候选内容摘要（按同样的范围重算）；审查结束时再算一次，候选变了就作废本轮。
+scope_digest() {
+  {
+    case "$MODE" in
+      uncommitted)
+        if git -C "$REPO" rev-parse --verify HEAD >/dev/null 2>&1; then
+          git -C "$REPO" --no-pager -c color.ui=false diff HEAD --
+        else
+          git -C "$REPO" --no-pager -c color.ui=false diff "$EMPTY_TREE" --
+        fi
+        while IFS= read -r -d '' p; do
+          [ -n "$p" ] || continue
+          git -C "$REPO" diff --no-index --no-color -- /dev/null "$p" 2>/dev/null || true
+        done < <(git -C "$REPO" ls-files --others --exclude-standard -z 2>/dev/null)
+        ;;
+      staged)
+        git -C "$REPO" --no-pager -c color.ui=false diff --cached --
+        ;;
+      base)
+        git -C "$REPO" --no-pager -c color.ui=false diff "$MB...HEAD" --
+        git -C "$REPO" --no-pager -c color.ui=false diff HEAD --
+        while IFS= read -r -d '' p; do
+          [ -n "$p" ] || continue
+          git -C "$REPO" diff --no-index --no-color -- /dev/null "$p" 2>/dev/null || true
+        done < <(git -C "$REPO" ls-files --others --exclude-standard -z 2>/dev/null)
+        ;;
+      commit)
+        git -C "$REPO" --no-pager -c color.ui=false show --format= "$COMMIT" --
+        ;;
+    esac
+  } 2>/dev/null | sha256sum | cut -d' ' -f1
+}
+candidate_sha="$(scope_digest)"
+run_id="$(date +%Y%m%d-%H%M%S)-r${ROUND:-auto}-$$-${RANDOM}"
+HOST="$(hostname 2>/dev/null || printf host)"
+
+# 在锁内完成：校验/初始化状态、检查上限、预留轮次并写回「running」。
 (
-  flock 9 || die "拿不到状态锁：$state_lock"
-  if [ "$RESET" -eq 1 ] && [ -f "$state_json" ]; then
-    jq --arg k "$key" 'del(.[$k])' "$state_json" >"$state_json.tmp" 2>/dev/null \
-      && mv "$state_json.tmp" "$state_json"
+  flock 9 || { printf 'codex-review: 拿不到状态锁：%s\n' "$state_lock" >&2; exit 1; }
+  if [ ! -s "$state_json" ]; then
+    tmp="$(mktemp "$STATE_DIR/.state.XXXXXX")" || exit 1
+    printf '{}\n' >"$tmp" || { rm -f "$tmp"; exit 1; }
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$state_json" || { rm -f "$tmp"; exit 1; }
   fi
-  if [ -f "$state_json" ]; then
-    jq -r --arg k "$key" '.[$k].round // 0' "$state_json" 2>/dev/null >"$prev_tmp"
-  else
-    printf '0\n' >"$prev_tmp"
-  fi
-) 9>"$state_lock" || exit 1
-prev_round="$(cat "$prev_tmp" 2>/dev/null)"
-rm -f "$prev_tmp"
-prev_round="${prev_round:-0}"
-[ -n "$ROUND" ] || ROUND=$(( prev_round + 1 ))
+  jq -e 'type == "object"' "$state_json" >/dev/null 2>&1 || {
+    printf 'codex-review: 状态文件不是合法 JSON：%s\n' "$state_json" >&2; exit 2; }
 
-if [ "$ROUND" -gt "$MAX_ROUNDS" ]; then
-  printf 'codex-review: 这个改动已经审过 %s 轮还没过。按规矩不再开第三轮。\n' "$MAX_ROUNDS" >&2
-  # 注意重定向顺序：先 >&2 再 2>/dev/null，否则 stderr 先被指向 /dev/null，
-  # stdout 再指过去也跟着没了 —— 争议点会整段消失。
-  if [ -f "$state_json" ]; then
-    jq -r --arg k "$key" '.[$k].findings[]? | "  [\(.severity)] \(.where) — \(.title)"' \
-      "$state_json" >&2 2>/dev/null
+  entry="$(jq -c --arg k "$key" '.[$k] // {}' "$state_json" 2>/dev/null)" || {
+    printf 'codex-review: 读状态文件失败：%s\n' "$state_json" >&2; exit 2; }
+  latest_round="$(jq -r '.round // 0' <<<"$entry")"
+  latest_cycle="$(jq -r '.cycle // 0' <<<"$entry")"
+  latest_state="$(jq -r '.state // ""' <<<"$entry")"
+  latest_sealed="$(jq -r '.sealed // false' <<<"$entry")"
+  latest_pid="$(jq -r '.owner_pid // empty' <<<"$entry")"
+  latest_host="$(jq -r '.host // empty' <<<"$entry")"
+  rounds="$(jq -c '.rounds // {}' <<<"$entry")"
+
+  cycle="$latest_cycle"; round="$ROUND"; prev_findings='[]'
+
+  if [ "$RESET" -eq 1 ]; then
+    cycle=$((latest_cycle + 1)); [ "$cycle" -ge 1 ] || cycle=1
+    round=1; rounds='{}'
+  elif [ -n "$ROUND" ]; then
+    [ "$cycle" -ge 1 ] || cycle=1
+    if [ "$round" -gt 1 ]; then
+      prev_findings="$(jq -c --arg r "$((round - 1))" '.[$r].findings // []' <<<"$rounds")"
+    fi
+  else
+    if [ "$latest_round" -eq 0 ]; then
+      cycle=1; round=1; rounds='{}'
+    elif [ "$latest_state" = "running" ] && [ "$latest_host" = "$HOST" ] && [ -n "$latest_pid" ] && kill -0 "$latest_pid" 2>/dev/null; then
+      # 另一个审查正在跑同一范围：预留下一轮，不覆盖它的记录
+      round=$((latest_round + 1))
+    elif [ "$latest_state" = "running" ]; then
+      # 预留者已不在本机/已退出：这一轮没有真正执行，重用它预留的轮次
+      round="$latest_round"
+      rounds="$(jq -c --arg r "$latest_round" 'del(.[$r])' <<<"$rounds")"
+    elif [ "$latest_sealed" = "true" ]; then
+      cycle=$((latest_cycle + 1)); round=1; rounds='{}'
+    else
+      round=$((latest_round + 1))
+    fi
+    if [ "$round" -gt "$MAX_ROUNDS" ]; then
+      findings_prev="$(jq -c --arg r "$latest_round" '.[$r].findings // []' <<<"$rounds")"
+      jq -n --argjson round "$latest_round" --argjson findings "$findings_prev" \
+        '{round:$round, findings:$findings}' >"$STAGE/blocked.json"
+      exit 5
+    fi
+    if [ "$round" -gt 1 ]; then
+      prev_findings="$(jq -c --arg r "$((round - 1))" '.[$r].findings // []' <<<"$rounds")"
+    fi
   fi
-  # 给对人看的排查顺序。这里刻意不把「放宽正则」放前面 ——
-  # 常规档位下同样会误报，先动正则等于在错误的地方找原因。
+
+  [ "$cycle" -ge 1 ] || cycle=1
+  entry_new="$(jq -nc \
+    --arg run_id "$run_id" --argjson round "$round" --argjson cycle "$cycle" \
+    --arg scope "$SCOPE_LABEL" --arg range "$RANGE" --arg sha "$candidate_sha" \
+    --arg model "$MODEL" --arg req "$REQUESTED_EFFORT" --arg eff "$EFFECTIVE_EFFORT" \
+    --argjson escalated "$ESCALATED" --arg reason "$ESCALATION_REASON" \
+    --argjson path_files "$HIGH_RISK_JSON" \
+    --arg host "$HOST" --argjson pid "$$" --arg ts "$(date -Is)" '
+    {run_id:$run_id, round:$round, cycle:$cycle, state:"running", sealed:false,
+     scope:$scope, range:$range, candidate_sha:$sha, model:$model,
+     effort:$eff, critical_files:$path_files,
+     requested_effort:$req, effective_effort:$eff, escalated:($escalated == 1),
+     escalation_reason:$reason, path_hit_files:$path_files,
+     owner_pid:$pid, host:$host, started_at:$ts, findings:[]}')" || exit 2
+
+  tmp="$(mktemp "$STATE_DIR/.state.XXXXXX")" || exit 1
+  if ! jq --arg k "$key" --argjson r "$round" --argjson e "$entry_new" '
+        .[$k] = (.[$k] // {}) |
+        .[$k].rounds = ((.[$k].rounds // {}) + {($r | tostring): $e}) |
+        (.[$k].rounds | keys | map(tonumber) | max) as $max |
+        (.[$k].rounds) as $rs |
+        .[$k] = ($rs[($max | tostring)] + {round: $max, rounds: $rs})
+      ' "$state_json" >"$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    printf 'codex-review: 更新状态文件失败：%s\n' "$state_json" >&2
+    exit 2
+  fi
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv "$tmp" "$state_json" || { rm -f "$tmp"; exit 2; }
+
+  jq -n --argjson round "$round" --argjson cycle "$cycle" \
+    --arg run_id "$run_id" --argjson previous "$prev_findings" \
+    '{round:$round, cycle:$cycle, run_id:$run_id, previous:$previous}' >"$STAGE/reserve.json"
+) 9>"$state_lock"
+reserve_rc=$?
+if [ "$reserve_rc" -eq 5 ]; then
+  printf 'codex-review: 这个改动已经审过 %s 轮还没过。按规矩不再开第三轮。\n' "$MAX_ROUNDS" >&2
+  if [ -f "$STAGE/blocked.json" ]; then
+    jq -r '.findings[]? | "  [\(.severity)] \(.where) — \(.title)"' "$STAGE/blocked.json" >&2 2>/dev/null
+    if [ "$JSON_ONLY" -eq 1 ]; then
+      jq -n --arg scope "$SCOPE_LABEL" --slurpfile b "$STAGE/blocked.json" '
+        ($b[0].findings // []) as $f |
+        {verdict:"block", round:$b[0].round, scope:$scope,
+         blockers:([$f[] | select(.severity == "BLOCKER")] | length),
+         nits:([$f[] | select(.severity == "NIT")] | length),
+         findings:$f, previous:[]}
+      '
+    fi
+  fi
   printf '\n两轮没过，按这个顺序查，不要先动 models.env：\n' >&2
-  printf '  1. PR 粒度。是不是一次塞了太多耦合改动，修第 1 轮意见时又改出新边角，自然打满两轮。\n' >&2
-  printf '     拆成两个 PR 往往就都过了。这一层最常中。\n' >&2
-  printf '  2. BLOCKER 判据。对照 rules/CODEX.md 看这几条是不是把「防御性建议」当成了「功能回归」：\n' >&2
-  printf '     业务容错、缺省值、数值边界。这三类属于灰区，判据里已明确算 NIT。\n' >&2
-  printf '  3. 敏感路径正则。确认是不是 AK_REVIEW_CRITICAL_PATTERN 把无关业务文件误升到了深审档。\n' >&2
-  printf '     只有第 3 条才需要改 models.env。\n' >&2
-  printf '\n三条都排除了，说明这条 BLOCKER 是真的：修它，或改完后 --reset 重审。\n' >&2
+  printf '  1. PR 粒度。是不是一次塞了太多耦合改动；拆成两个 PR 往往就都过了。\n' >&2
+  printf '  2. BLOCKER 判据。对照 rules/CODEX.md 的三类灰区，看是否把防御性建议判成回归。\n' >&2
+  printf '  3. 敏感路径正则。确认不是 AK_REVIEW_CRITICAL_PATTERN 误升档；只有这一步才改 models.env。\n' >&2
+  printf '\n三条都排除了，说明这条 BLOCKER 是真的：修它，或与用户确认后由本人 --reset 重审。\n' >&2
   exit 5
 fi
+if [ "$reserve_rc" -ne 0 ]; then
+  printf 'codex-review: 轮次预留失败（exit %s）。\n' "$reserve_rc" >&2
+  exit 2
+fi
 
-printf 'codex-review: 第 %s/%s 轮，%s，%s 行 diff，模型 %s %s%s\n' \
-  "$ROUND" "$MAX_ROUNDS" "$SCOPE_LABEL" "$DIFF_LINES" "$MODEL" "$EFFORT" \
-  "$([ -n "$ESCALATE_REASON" ] && printf '（升档：%s）' "$ESCALATE_REASON")"
+ROUND="$(jq -r '.round' "$STAGE/reserve.json")"
+CYCLE="$(jq -r '.cycle' "$STAGE/reserve.json")"
+RESERVED_RUN_ID="$(jq -r '.run_id' "$STAGE/reserve.json")"
+PREV_FINDINGS="$(jq -c '.previous' "$STAGE/reserve.json")"
+# 预留时的 run_id 已写入状态；后面写回以它为准
+run_id="$RESERVED_RUN_ID"
 
-run_id="$(date +%Y%m%d-%H%M%S)-r${ROUND}"
+RUN_DIR="$(mktemp -d "$STATE/review-${run_id}-XXXXXX")" || protocol "建不了本次日志目录"
+cp -- "$DIFF_FILE" "$RUN_DIR/diff.patch"
+cp -- "$FILES_NL" "$RUN_DIR/files.txt"
+BRIEF_FILE="$RUN_DIR/brief.md"
+OUT_JSON="$RUN_DIR/model-result.json"
+OUT_LOG="$RUN_DIR/log.jsonl"
+OUT_ERR="$RUN_DIR/log.err"
+RESULT_JSON="$RUN_DIR/result.json"
 
-# ---- 审查简报 ------------------------------------------------------------
-BRIEF="你在做合并前的代码审查。只读，不要修改、创建或删除任何文件，不要提交、推送、合并。
+# ---- 复审：上一轮 finding 的引用文本 --------------------------------------
+PREV_COUNT="$(jq 'length' <<<"$PREV_FINDINGS")"
+if [ "$PREV_COUNT" -gt 0 ]; then
+  PREV_TEXT="$(jq -r 'to_entries[] | "P\(.key + 1) [\(.value.severity // "?")] \(.value.where // "?") — \(.value.title // "?")" + (if (.value.trigger // "") != "" then "\n    触发：\(.value.trigger)" else "" end)' <<<"$PREV_FINDINGS")"
+else
+  PREV_TEXT="（无）"
+fi
 
-第一次审查这个改动。审查范围：$SCOPE_LABEL。
+if [ "$ROUND" -eq 1 ]; then
+  ROUND_NOTE="这是首轮独立审查。上一轮没有 finding；previous 必须输出空数组 []。"
+else
+  ROUND_NOTE="这是第 $ROUND 轮复审。下面这些是第 $((ROUND - 1)) 轮留下的 finding，必须在 previous 里按 ref（P1..）逐项给出 fixed / still_present / needs_check 和当前候选上的证据；不能因为上一轮提过就忽略尚未修复的项：
+$PREV_TEXT"
+fi
 
-审查标准，严格照这个来。你的任务是拦住会让这次上线出事的问题，不是找出所有理论上可能出错的地方。
-1. 只有下面这几类才算 BLOCKER，而且必须写出一条能复现的触发路径：
-   - 会丢数据、写坏数据、迁移不可逆；
-   - 会算错钱、算错数量、算错统计；
-   - 越权：能读到或改到不该有的权限范围；
-   - 对外发错消息（邮件、IM、公开评论、Webhook）；
-   - 崩溃或死循环，且路径可达。
-2. 其余全部记为 NIT，不拦合并。风格、命名、注释、抽象层次、日志措辞、缺少防御性检查、性能微优化、理论上的极端并发，全部是 NIT。
-3. 同一个根因的多个表现合成一条，不要拆成三条凑数。
-4. 不要重复上一轮已经提过的意见；那些算 NIT 或已解决。
-5. 你没实际跑通的，runnable 写 false。不要为了显得严谨写成 true。
-6. **判 BLOCKER 前先回答一个问题：谁会真的这样调用它？**
-   一律降为 NIT，不管你能不能复现：
-   - 数值极端：浮点溢出成 Infinity、精度只剩最后几位、超大数组、超长字符串；
-   - 需要两个几乎不会同时出现的条件才成立的（并发窗口、极端时序）；
-   - 性能问题，除非这次改动让它从可用变成不可用，并且你能给出实测数字；
-   - 函数是内部私有、仓库里确实没有调用方、而且它的入参已经由上游校验过。
-   反过来，下面这些**不算**极端输入，该报 BLOCKER 就报：
-   - **导出的、公开的、或跨模块的函数**：默认它有调用方，就算这个仓库里没搜到，也不要因此降级。
-   - 改动改变了函数对一个合法常见输入的返回语义：之前算对，现在算错、算成 NaN、抛错。
-     比如原来的求和被改成依赖一个可能缺失的字段。这是回归，不是边界情况。
-   - 处理钱、数量、统计的函数，对正常业务数据给出错数。
-7. 别为了凑数量而拆条。一个改动只有一条真问题，就只报一条。零条 BLOCKER 是完全正常的结果。
-8. **拿不准是 BLOCKER 还是 NIT 的时候，选 NIT，并在 title 里写明你的犹豫。**
-   漏掉一个 NIT 的代价是记一笔；误报一个 BLOCKER 的代价是把整条上线流程卡死。
-   这两件事的代价不对称，所以拿不准就往下压。
+BRIEF="你在做合并前的代码审查（第 $ROUND/$MAX_ROUNDS 轮）。只读：不要修改、创建或删除任何文件，不要提交、推送、合并。
 
-你需要看的 diff：用 git 命令自己取，范围是 \`${RANGE}\`，仓库在 $REPO。也可以读 diff 涉及的文件全文来判断上下文。
+审查范围：$SCOPE_LABEL
+仓库：$REPO
+本次候选的完整 diff 已保存到：$RUN_DIR/diff.patch（含未跟踪文件、删除与重命名的两端口径；直接读它）
+改动文件清单：$RUN_DIR/files.txt
+你可以读仓库里的文件来核实上下文，但不要越界改文件。
 
-$([ -n "$HIGH_RISK_FILES" ] && printf '这次改动碰到了钱、权限、认证或数据结构的路径，按最严标准看：\n%s\n' "$HIGH_RISK_FILES")
+$ROUND_NOTE
 
-按给定的 JSON schema 输出。verdict 是 pass 时 blockers 必须是 0。"
+审查标准（唯一来源：rules/CODEX.md 的 review-policy 块）：
+$REVIEW_POLICY
 
-BRIEF_FILE="$STATE/review-brief-${run_id}.md"
+输出要求：
+- 按给定的 JSON schema 输出；round 写 $ROUND，scope 写“$SCOPE_LABEL”（程序会再赋值，但不要留空）。
+- blockers 必须等于 findings 中 severity=BLOCKER 的条数，nits 同理；verdict 与 BLOCKER 条数一致。
+- findings 只放本轮的新 finding；上一轮 finding 的处理情况放 previous。
+- previous 的顺序/ref 用 P1..P$PREV_COUNT。没有上一轮 finding 时 previous 为 []。
+- 没有可信 BLOCKER 就返回 pass；零条 findings 是正常结果。"
+
 printf '%s\n' "$BRIEF" >"$BRIEF_FILE"
 
-out_json="$STATE/review-${run_id}.json"
-out_log="$STATE/review-${run_id}.log"
+mark_round_failed() { # <reason>
+  local reason="$1"
+  (
+    flock 9 || exit 1
+    cur_run="$(jq -r --arg k "$key" --argjson r "$ROUND" '.[$k].rounds[($r | tostring)].run_id // empty' "$state_json" 2>/dev/null)"
+    [ "$cur_run" = "$run_id" ] || { printf 'codex-review: 状态所有权已变化，未写回失败记录\n' >&2; exit 1; }
+    tmp="$(mktemp "$STATE_DIR/.state.XXXXXX")" || exit 1
+    if ! jq --arg k "$key" --argjson r "$ROUND" --arg reason "$reason" --arg ts "$(date -Is)" '
+          .[$k].rounds[($r | tostring)] += {state:"failed", sealed:false, error:$reason, finished_at:$ts} |
+          (.[$k].rounds | keys | map(tonumber) | max) as $max |
+          (.[$k].rounds) as $rs |
+          .[$k] = ($rs[($max | tostring)] + {round: $max, rounds: $rs})
+        ' "$state_json" >"$tmp" 2>/dev/null; then
+      rm -f "$tmp"; exit 1
+    fi
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$state_json"
+  ) 9>"$state_lock" || true
+}
 
-# ---- 调用 ----------------------------------------------------------------
-( cd "$REPO" && timeout --signal=TERM "$TIMEOUT" codex exec \
+# ---- 调用模型 --------------------------------------------------------------
+printf 'codex-review: 第 %s/%s 轮，%s，%s 个文件 / %s 字节 diff，模型 %s %s%s\n' \
+  "$ROUND" "$MAX_ROUNDS" "$SCOPE_LABEL" "$FILE_COUNT" "$DIFF_BYTES" "$MODEL" "$EFFECTIVE_EFFORT" \
+  "${ESCALATION_REASON:+（$ESCALATION_REASON）}" >&2
+
+( cd "$REPO" && timeout --signal=TERM --kill-after=10 "$TIMEOUT" codex exec \
     -C "$REPO" \
     -m "$MODEL" \
     -s read-only \
-    -c "model_reasoning_effort=$EFFORT" \
+    -c "model_reasoning_effort=$EFFECTIVE_EFFORT" \
     --output-schema "$SCHEMA" \
-    -o "$out_json" \
+    -o "$OUT_JSON" \
     --json \
-    "$(cat "$BRIEF_FILE")" </dev/null ) >"$out_log.jsonl" 2>"$out_log.err"
+    "$(cat "$BRIEF_FILE")" </dev/null ) >"$OUT_LOG" 2>"$OUT_ERR"
 rc=$?
 
-if [ "$rc" -eq 124 ]; then
-  printf 'codex-review: 超时 %ss。日志 %s\n' "$TIMEOUT" "$out_log" >&2
+if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+  mark_round_failed "timeout ${TIMEOUT}s"
+  printf 'codex-review: 超时 %ss。日志 %s\n' "$TIMEOUT" "$OUT_LOG" >&2
   exit 3
 fi
-
-if [ ! -s "$out_json" ]; then
+if [ "$rc" -ne 0 ]; then
+  mark_round_failed "codex exit $rc"
+  printf 'codex-review: codex 调用失败（exit %s）。stderr：\n' "$rc" >&2
+  tail -c 3000 "$OUT_ERR" >&2
+  printf '\n日志：%s\n' "$OUT_LOG" >&2
+  exit 2
+fi
+if [ ! -s "$OUT_JSON" ]; then
+  mark_round_failed "empty output"
   printf 'codex-review: 没拿到结构化结果。stderr：\n' >&2
-  tail -c 2000 "$out_log.err" >&2
+  tail -c 3000 "$OUT_ERR" >&2
+  exit 2
+fi
+if [ "$(scope_digest)" != "$candidate_sha" ]; then
+  mark_round_failed "candidate changed during review"
+  printf 'codex-review: 审查期间候选内容发生变化，本轮结论作废。请等改动稳定后重跑。\n' >&2
   exit 2
 fi
 
-if ! jq -e '.findings' "$out_json" >/dev/null 2>&1; then
-  printf 'codex-review: 结果不是预期的 JSON：\n' >&2
-  head -c 2000 "$out_json" >&2
+# ---- 协议校验：schema、计数、判定自洽 -------------------------------------
+VALID_JQ='
+  type == "object" and
+  ((keys - ["blockers","findings","nits","previous","round","scope","verdict"]) | length == 0) and
+  (has("blockers") and has("findings") and has("nits") and has("round") and has("scope") and has("verdict")) and
+  (.verdict == "pass" or .verdict == "block") and
+  (.round | type == "number" and . == floor) and
+  (.scope | type == "string") and
+  (.blockers | type == "number" and . == floor and . >= 0) and
+  (.nits | type == "number" and . == floor and . >= 0) and
+  (.findings | type == "array" and all(.[];
+    (type == "object") and
+    ((keys | sort) == (["fix","impact","runnable","severity","title","trigger","where"] | sort)) and
+    (.severity == "BLOCKER" or .severity == "NIT") and
+    (.title | type == "string" and length > 0) and
+    (.where | type == "string" and length > 0) and
+    (.trigger | type == "string") and
+    (.impact | type == "string") and
+    (.fix | type == "string") and
+    (.runnable | type == "boolean"))) and
+  ((has("previous") | not) or (.previous | type == "array" and all(.[];
+    (type == "object") and
+    ((keys | sort) == (["evidence","ref","status"] | sort)) and
+    (.ref | type == "string" and length > 0) and
+    (.status == "fixed" or .status == "still_present" or .status == "needs_check") and
+    (.evidence | type == "string" and length > 0)))) and
+  (.blockers == ([.findings[] | select(.severity == "BLOCKER")] | length)) and
+  (.nits == ([.findings[] | select(.severity == "NIT")] | length))
+'
+if ! jq -e "$VALID_JQ" "$OUT_JSON" >/dev/null 2>&1; then
+  mark_round_failed "schema/protocol invalid"
+  printf 'codex-review: 模型输出不符合 schema 或计数不一致：\n' >&2
+  head -c 3000 "$OUT_JSON" >&2
+  printf '\n' >&2
   exit 2
 fi
 
-# ---- 汇总 ----------------------------------------------------------------
-blockers="$(jq '[.findings[] | select(.severity=="BLOCKER")] | length' "$out_json")"
-nits="$(jq '[.findings[] | select(.severity=="NIT")] | length' "$out_json")"
-verdict="$(jq -r '.verdict' "$out_json")"
-[ "$blockers" -gt 0 ] && verdict="block"
+MODEL_VERDICT="$(jq -r '.verdict' "$OUT_JSON")"
+MODEL_BLOCKERS="$(jq -r '.blockers' "$OUT_JSON")"
 
-# 记状态：拦下来的意见、用的型号档位、以及为什么升档，全都留档。
-# 升档记录是审计线索：事后想知道"这次到底是不是深审了"，看这里。
-entry="$(jq -nc --arg k "$key" --argjson round "$ROUND" --arg scope "$SCOPE_LABEL" \
-      --arg model "$MODEL" --arg effort "$EFFORT" \
-      --argjson escalated "$ESCALATED" --arg reason "$ESCALATE_REASON" \
-      --argjson files "$(printf '%s\n' "$HIGH_RISK_FILES" | jq -Rn '[inputs|select(length>0)]')" \
-      --slurpfile f "$out_json" \
-      '{key:$k, round:$round, scope:$scope,
-        model:$model, effort:$effort, escalated:$escalated, escalate_reason:$reason,
-        critical_files:$files, findings:$f[0].findings}')"
-# 写回同样在 flock 下：多个线程同时收尾时不会互相覆盖。
-(
-  flock 9 || die "拿不到状态锁：$state_lock"
-  if [ -f "$state_json" ]; then
-    jq --arg k "$key" --argjson e "$entry" '.[$k] = $e' "$state_json" >"$state_json.tmp" 2>/dev/null \
-      && mv "$state_json.tmp" "$state_json"
-  else
-    jq -n --arg k "$key" --argjson e "$entry" '{($k): $e}' >"$state_json"
+# previous 中的 ref 必须与上一轮一一对应；未知/重复 ref 是协议错误
+if [ "$PREV_COUNT" -eq 0 ]; then
+  if [ "$(jq '(.previous // []) | length' "$OUT_JSON")" -ne 0 ]; then
+    mark_round_failed "unexpected previous findings"
+    printf 'codex-review: 首轮/无上一轮 finding 时 previous 必须为空\n' >&2
+    exit 2
   fi
-) 9>"$state_lock" || die "写入审查状态失败：$state_json"
-
-if [ "$JSON_ONLY" -eq 1 ]; then
-  jq . "$out_json"
+  MODEL_PREV_REF_LIST=""
 else
-  printf '\n=== 第 %s/%s 轮审查结果：%s ===\n' "$ROUND" "$MAX_ROUNDS" "${verdict}"
-  printf '范围：%s　BLOCKER %s 条，建议 %s 条\n' "$SCOPE_LABEL" "$blockers" "$nits"
-  printf '审查模型：%s %s%s\n' "$MODEL" "$EFFORT" \
-    "$([ -n "$ESCALATE_REASON" ] && printf '（已升档：%s）' "$ESCALATE_REASON")"
-  if [ "$blockers" -gt 0 ]; then
-    printf '\n阻断级（必须修）：\n'
-    jq -r '.findings[] | select(.severity=="BLOCKER") |
-      "  \(.where) — \(.title)\n    触发：\(.trigger)\n    后果：\(.impact)\n    改法：\(.fix)\n    已复现：\(.runnable)\n"' "$out_json"
+  # 先检查是否有重复或未知 ref
+  bad_prev="$(jq -r --argjson n "$PREV_COUNT" '
+    [(.previous // [])[].ref] as $refs |
+    ($refs | group_by(.) | map(select(length > 1)) | map(.[0])) as $dup |
+    ([range(1; $n + 1) | "P\(.)"]) as $expected |
+    ($refs - $expected) as $unknown |
+    ($dup + $unknown) | unique | join(",")
+  ' "$OUT_JSON")"
+  if [ -n "$bad_prev" ]; then
+    mark_round_failed "bad previous refs: $bad_prev"
+    printf 'codex-review: previous 里有重复或未知的 ref：%s\n' "$bad_prev" >&2
+    exit 2
   fi
-  if [ "$nits" -gt 0 ]; then
-    printf '建议级（不拦合并，记着就行）：\n'
-    jq -r '.findings[] | select(.severity=="NIT") | "  \(.where) — \(.title)"' "$out_json"
-  fi
-  printf '\n日志：%s\n' "$out_log"
 fi
 
-# 两轮上限：修完第二轮还是有阻断级，就停下交给人，不再开第三轮。
-# --reset 只留给"用户明确换了方案要重新走一遍"这种情况。
-if [ "$blockers" -gt 0 ]; then
+# 逐条核对上一轮 finding：缺失、仍存在、待核查都生成对应的未关闭 finding
+SYNTH_FILE="$RUN_DIR/synthetic-prior.json"
+: >"$SYNTH_FILE"
+if [ "$PREV_COUNT" -gt 0 ]; then
+  # 用 jq 生成仍未关闭的合成 finding（severity 沿用原 finding）
+  jq -n --argjson prev "$PREV_FINDINGS" --slurpfile model "$OUT_JSON" '
+    ($model[0].previous // []) as $res |
+    [ range(0; $prev | length) as $i |
+      ($prev[$i]) as $p |
+      ("P\($i + 1)") as $ref |
+      ($res | map(select(.ref == $ref)) | .[0]) as $r |
+      if ($r != null and $r.status == "fixed") then empty
+      else
+        ($p.severity // "BLOCKER") as $sev |
+        (if $r == null
+         then {severity:$sev, title:"上轮 finding 未逐项复核（\($ref)）：\($p.title // "?")",
+               where:($p.where // "?"),
+               trigger:"复审没有给出 \($ref) 的状态与证据",
+               impact:($p.impact // ""), fix:($p.fix // ""), runnable:false}
+         else {severity:$sev, title:"上轮 finding 未关闭（\($ref)/\($r.status)）：\($p.title // "?")",
+               where:($p.where // "?"),
+               trigger:(($p.trigger // "") + "｜复审证据：" + ($r.evidence // "")),
+               impact:($p.impact // ""), fix:($p.fix // ""), runnable:false}
+         end)
+      end
+    ]
+  ' >"$SYNTH_FILE" || { mark_round_failed "prior synthesis failed"; protocol "核对上一轮 finding 失败"; }
+else
+  printf '[]\n' >"$SYNTH_FILE"
+fi
+
+jq --slurpfile synth "$SYNTH_FILE" '.findings + $synth[0]' "$OUT_JSON" >"$RUN_DIR/findings.json" || {
+  mark_round_failed "merge findings failed"; protocol "合并 findings 失败"; }
+FINAL_BLOCKERS="$(jq '[.[] | select(.severity == "BLOCKER")] | length' "$RUN_DIR/findings.json")"
+FINAL_NITS="$(jq '[.[] | select(.severity == "NIT")] | length' "$RUN_DIR/findings.json")"
+FINAL_VERDICT="pass"
+[ "$FINAL_BLOCKERS" -gt 0 ] && FINAL_VERDICT="block"
+jq '.previous // []' "$OUT_JSON" >"$RUN_DIR/previous.json"
+
+# verdict 与 blockers 的显式矛盾属于协议错误；「pass 但上一轮未关闭」则由程序强制为 block
+if [ "$MODEL_VERDICT" = "pass" ] && [ "$MODEL_BLOCKERS" -gt 0 ]; then
+  mark_round_failed "verdict/blockers contradiction"
+  printf 'codex-review: 模型输出矛盾：verdict=pass 但有 %s 条 BLOCKER\n' "$MODEL_BLOCKERS" >&2
+  exit 2
+fi
+if [ "$MODEL_VERDICT" = "block" ] && [ "$MODEL_BLOCKERS" -eq 0 ]; then
+  synth_blockers="$(jq '[.[] | select(.severity == "BLOCKER")] | length' "$SYNTH_FILE")"
+  if [ "$synth_blockers" -eq 0 ]; then
+    mark_round_failed "verdict/blockers contradiction"
+    printf 'codex-review: 模型输出矛盾：verdict=block 但没有 BLOCKER finding，也没有未关闭的旧阻断项\n' >&2
+    exit 2
+  fi
+fi
+
+jq -n --argjson round "$ROUND" --arg scope "$SCOPE_LABEL" --arg verdict "$FINAL_VERDICT" \
+  --argjson blockers "$FINAL_BLOCKERS" --argjson nits "$FINAL_NITS" \
+  --slurpfile findings "$RUN_DIR/findings.json" --slurpfile prev "$RUN_DIR/previous.json" \
+  '{verdict:$verdict, round:$round, scope:$scope, blockers:$blockers, nits:$nits,
+    findings:$findings[0], previous:$prev[0]}' >"$RESULT_JSON" || protocol "生成结果 JSON 失败"
+
+# ---- 写回状态（核对所有权） ------------------------------------------------
+SEALED=false
+[ "$FINAL_VERDICT" = "pass" ] && SEALED=true
+writeback_ok=0
+(
+  flock 9 || exit 1
+  cur_run="$(jq -r --arg k "$key" --argjson r "$ROUND" '.[$k].rounds[($r | tostring)].run_id // empty' "$state_json" 2>/dev/null)"
+  [ "$cur_run" = "$run_id" ] || { printf 'codex-review: 状态所有权已变化，拒绝覆盖（本轮 %s）\n' "$ROUND" >&2; exit 2; }
+  cur_entry="$(jq -c --arg k "$key" --argjson r "$ROUND" '.[$k].rounds[($r | tostring)]' "$state_json")"
+  tmp="$(mktemp "$STATE_DIR/.state.XXXXXX")" || exit 1
+  if ! jq --arg k "$key" --argjson r "$ROUND" --argjson old "$cur_entry" \
+        --argjson findings "$(cat "$RUN_DIR/findings.json")" \
+        --argjson previous "$(cat "$RUN_DIR/previous.json")" \
+        --argjson sealed "$SEALED" --arg verdict "$FINAL_VERDICT" \
+        --argjson blockers "$FINAL_BLOCKERS" --argjson nits "$FINAL_NITS" \
+        --arg log_dir "$RUN_DIR" --arg ts "$(date -Is)" '
+        ($old + {state:"done", sealed:$sealed, verdict:$verdict, blockers:$blockers, nits:$nits,
+                 findings:$findings, previous:$previous, log_dir:$log_dir, finished_at:$ts}) as $new |
+        .[$k].rounds[($r | tostring)] = $new |
+        (.[$k].rounds | keys | map(tonumber) | max) as $max |
+        (.[$k].rounds) as $rs |
+        .[$k] = ($rs[($max | tostring)] + {round: $max, rounds: $rs})
+      ' "$state_json" >"$tmp" 2>/dev/null; then
+    rm -f "$tmp"; exit 1
+  fi
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv "$tmp" "$state_json" || { rm -f "$tmp"; exit 1; }
+) 9>"$state_lock" || writeback_ok=$?
+if [ "${writeback_ok:-0}" -ne 0 ]; then
+  printf 'codex-review: 写回状态失败，本轮结果未入账。\n' >&2
+  exit 2
+fi
+
+# ---- 输出 ------------------------------------------------------------------
+if [ "$JSON_ONLY" -eq 1 ]; then
+  cat -- "$RESULT_JSON"
+else
+  printf '\n=== 第 %s/%s 轮审查结果：%s ===\n' "$ROUND" "$MAX_ROUNDS" "$FINAL_VERDICT"
+  printf '范围：%s　BLOCKER %s 条，建议 %s 条\n' "$SCOPE_LABEL" "$FINAL_BLOCKERS" "$FINAL_NITS"
+  printf '审查模型：%s %s（请求 %s）%s\n' "$MODEL" "$EFFECTIVE_EFFORT" "$REQUESTED_EFFORT" \
+    "$([ -n "$ESCALATION_REASON" ] && printf '（%s）' "$ESCALATION_REASON")"
+  if [ "$FINAL_BLOCKERS" -gt 0 ]; then
+    printf '\n阻断级（必须修）：\n'
+    jq -r '.[] | select(.severity == "BLOCKER") |
+      "  \(.where) — \(.title)\n    触发：\(.trigger)\n    后果：\(.impact)\n    改法：\(.fix)\n    已复现：\(.runnable)\n"' \
+      "$RUN_DIR/findings.json"
+  fi
+  if [ "$FINAL_NITS" -gt 0 ]; then
+    printf '建议级（不拦合并，记着就行）：\n'
+    jq -r '.[] | select(.severity == "NIT") | "  \(.where) — \(.title)"' "$RUN_DIR/findings.json"
+  fi
+  printf '\n日志：%s\n' "$RUN_DIR"
+fi
+
+if [ "$FINAL_BLOCKERS" -gt 0 ]; then
   if [ "$ROUND" -ge "$MAX_ROUNDS" ]; then
-    printf '\n第 %s 轮仍有 BLOCKER。停止自动审查，把上面阻断级原样交给用户拍板。\n' "$MAX_ROUNDS"
+    printf '\n第 %s 轮仍有 BLOCKER。停止自动审查，把上面阻断级原样交给用户拍板。\n' "$MAX_ROUNDS" >&2
     exit 5
   fi
-  printf '\n修完再跑一次就是第 %s 轮。\n' "$(( ROUND + 1 ))"
+  printf '\n修完再跑一次就是第 %s 轮。\n' "$((ROUND + 1))" >&2
   exit 4
 fi
 

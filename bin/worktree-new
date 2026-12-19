@@ -5,18 +5,26 @@
 # 这个脚本只给外部终端 / SSH 用。
 # 建在工作树的同级目录 <repo>.worktrees/<名字>，和主仓分开，主仓状态不受影响。
 #
+# 删除外部工作树前会核对：路径在受管目录内、确为 git 关联工作树、不是主工作树或
+# 当前目录、没有 codex-worker 活跃写锁；有未提交/未跟踪/被忽略产物时列出并拒绝，
+# 只有显式 --force 才继续。分支不自动删除，名字会打出来由人决定。
+#
 # 用法：
 #   worktree-new [选项] [<仓库>] <名字>
 #
 # 选项：
-#   --base <ref>   从哪个分支/提交拉，默认当前 HEAD
-#   --list         列出现有工作树
-#   --remove <名字>  删除（会先检查有没有未提交改动，有就拒绝）
+#   --base <ref>    从哪个分支/提交拉，默认当前 HEAD
+#   --list          列出现有工作树
+#   --remove <名字> 删除受管外部工作树（见上面的保护）
+#   --force         删除时允许有未提交/未跟踪/被忽略产物；不改变路径与锁校验
 #   -h, --help
 #
 # 输出：新工作树的绝对路径（可直接喂给 codex-worker）。
 
 set -uo pipefail
+
+KIT="${AGENT_KIT:-$HOME/.agent-kit}"
+STATE_CODEX="$KIT/state/codex"
 
 die() { printf 'worktree-new: %s\n' "$*" >&2; exit 1; }
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
@@ -24,6 +32,7 @@ usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
 BASE=""
 LIST=0
 REMOVE=""
+FORCE=0
 REPO=""
 NAME=""
 
@@ -32,6 +41,7 @@ while [ $# -gt 0 ]; do
     --base) [ $# -ge 2 ] || die "--base 需要参数"; BASE="$2"; shift 2 ;;
     --list) LIST=1; shift ;;
     --remove) [ $# -ge 2 ] || die "--remove 需要参数"; REMOVE="$2"; shift 2 ;;
+    --force) FORCE=1; shift ;;
     -h|--help) usage ;;
     -*) die "未知选项 $1（-h 看用法）" ;;
     *) if [ -z "$REPO" ]; then REPO="$1"; else NAME="$1"; fi; shift ;;
@@ -42,7 +52,8 @@ done
 [ -d "$REPO" ] || die "目录不存在：$REPO"
 REPO="$(cd "$REPO" && pwd)"
 git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "$REPO 不是 git 仓库"
-ROOT="$(git -C "$REPO" rev-parse --show-toplevel)"
+ROOT="$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null)" || die "取不到仓库根目录：$REPO"
+ROOT="$(cd "$ROOT" && pwd -P)"
 WT_BASE="$(dirname "$ROOT")/$(basename "$ROOT").worktrees"
 
 if [ "$LIST" -eq 1 ]; then
@@ -50,23 +61,73 @@ if [ "$LIST" -eq 1 ]; then
   exit 0
 fi
 
+valid_name() {
+  local n="$1"
+  [ -n "$n" ] || return 1
+  case "$n" in */*|.*|*..*) return 1 ;; esac
+  return 0
+}
+
 if [ -n "$REMOVE" ]; then
+  valid_name "$REMOVE" || die "名字不合法：$REMOVE（不能带斜杠、点开头或 ..）"
+  # Orca 会话里的工作树交给面板删；外部工作树也被统一纳入下面的归属校验。
+  if [ -n "${ORCA_CLI_COMMAND:-}" ]; then
+    die "你在 Orca 会话里，工作树删除交给 Orca 面板确认，不要从脚本删"
+  fi
   target="$WT_BASE/$REMOVE"
   [ -d "$target" ] || die "工作树不存在：$target"
-  dirty="$(git -C "$target" status --porcelain 2>/dev/null)"
-  [ -n "$dirty" ] && { printf '%s\n' "$dirty" >&2; die "$target 还有未提交改动，先处理掉再删"; }
-  git -C "$ROOT" worktree remove "$target" || die "git worktree remove 失败"
+  target_real="$(cd "$target" && pwd -P)"
+  base_real="$(cd "$WT_BASE" && pwd -P)"
+  case "$target_real" in
+    "$base_real"/*) ;;
+    *) die "$target_real 不在受管工作树目录 $base_real 下，拒绝删除" ;;
+  esac
+  root_real="$(cd "$ROOT" && pwd -P)"
+  [ "$target_real" = "$root_real" ] && die "$target_real 是主工作树，拒绝删除"
+  case "$(pwd -P)/" in
+    "$target_real"/*) die "当前目录在要删除的工作树里，先离开再删：$target_real" ;;
+  esac
+  # 只删 git 登记过的关联工作树，不删任意目录。
+  git -C "$ROOT" worktree list --porcelain 2>/dev/null | grep -Fxq "worktree $target_real" \
+    || die "$target_real 不是 $ROOT 登记的工作树，拒绝删除"
 
-  # 清掉 codex-worker 留下的活跃标记，避免下次同名工作树被误拦。
-  hash="$(printf '%s' "$target" | sha1sum | cut -c1-12)"
-  rm -f "$HOME/.agent-kit/state/codex/active-$hash.json" 2>/dev/null
+  # 与 codex-worker 共用同一把工作树写锁：持锁期间不会有人开始新的写入。
+  hash="$(printf '%s' "$target_real" | sha1sum | cut -c1-12)"
+  mkdir -p "$STATE_CODEX/locks" 2>/dev/null || true
+  lock_file="$STATE_CODEX/locks/$hash.lock"
+  exec 9>>"$lock_file" || die "打不开写锁：$lock_file"
+  if ! flock -n 9; then
+    holder="$(cat -- "$lock_file" 2>/dev/null || true)"
+    printf 'worktree-new: 这个工作树有活跃写者（或写锁未释放）：%s\n' "$target_real" >&2
+    [ -n "$holder" ] && printf '  持有者：%s\n' "$holder" >&2
+    die "确认那个进程结束后再删；拒绝在写入进行中移除工作树"
+  fi
 
-  printf '已删除 %s\n' "$target"
+  # 跟踪改动、未跟踪文件、以及被忽略的产物都列出来；有内容默认拒绝。
+  status_all="$(git -C "$target_real" status --porcelain --ignored 2>&1)" || die "读不了工作树状态：$target_real"
+  if [ -n "$status_all" ]; then
+    printf 'worktree-new: %s 还有未保全的内容：\n' "$target_real" >&2
+    printf '%s\n' "$status_all" | head -40 | sed 's/^/  /' >&2
+    n_all="$(printf '%s\n' "$status_all" | wc -l | tr -d ' ')"
+    [ "$n_all" -gt 40 ] && printf '  …还有 %s 条\n' "$((n_all - 40))" >&2
+    if [ "$FORCE" -ne 1 ]; then
+      die "默认不删有未提交/未跟踪/被忽略产物的工作树；确认都不需要后加 --force"
+    fi
+  fi
+  branch="$(git -C "$target_real" symbolic-ref --short -q HEAD 2>/dev/null || echo detached)"
+  rm_args=(worktree remove)
+  [ "$FORCE" -eq 1 ] && rm_args+=(--force)
+  git -C "$ROOT" "${rm_args[@]}" "$target_real" || die "git worktree remove 失败"
+  rm -f "$STATE_CODEX/active-$hash.json" 2>/dev/null || true
+  printf '已删除工作树 %s\n' "$target_real"
+  if [ "$branch" != "detached" ]; then
+    printf '分支 %s 仍保留；要删请自行确认已合并后执行：git -C %s branch -d %s\n' "$branch" "$ROOT" "$branch"
+  fi
   exit 0
 fi
 
 [ -n "$NAME" ] || die "用法：worktree-new [选项] [<仓库>] <名字>"
-case "$NAME" in */*|.*) die "名字不能带斜杠或点开头：$NAME" ;; esac
+valid_name "$NAME" || die "名字不合法：$NAME（不能带斜杠、点开头或 ..）"
 
 # Orca 会话里不要裸建工作树：由 worker-start --worktree new-child 交给 Orca 建，
 # 它才会被侧边栏、Diff 面板和 Setup Hook 纳管。
@@ -76,15 +137,21 @@ if [ -n "${ORCA_CLI_COMMAND:-}" ]; then
   或：orca worktree create --name $NAME --json"
 fi
 
+if [ -n "$BASE" ]; then
+  git -C "$ROOT" rev-parse --verify "$BASE^{commit}" >/dev/null 2>&1 || die "--base 不存在：$BASE"
+fi
 target="$WT_BASE/$NAME"
-[ -e "$target" ] && die "已存在：$target（用 --list 看，或换个名字）"
+if [ -e "$target" ] || [ -L "$target" ]; then
+  die "已存在：$target（用 --list 看，或换个名字）"
+fi
+[ -L "$WT_BASE" ] && die "工作树目录是软链，拒绝使用：$WT_BASE"
+mkdir -p "$WT_BASE" || die "建不了工作树目录：$WT_BASE"
 
-mkdir -p "$WT_BASE"
 # git 自己的 "Preparing worktree" 提示走 stderr，stdout 只留路径，方便 $(...) 直接吃。
 if [ -n "$BASE" ]; then
-  git -C "$ROOT" worktree add -b "$NAME" "$target" "$BASE" >&2 || die "建工作树失败"
+  git -C "$ROOT" worktree add -b "$NAME" "$target" "$BASE" >&2 || { rm -rf -- "$target" 2>/dev/null || true; die "建工作树失败"; }
 else
-  git -C "$ROOT" worktree add -b "$NAME" "$target" >&2 || die "建工作树失败"
+  git -C "$ROOT" worktree add -b "$NAME" "$target" >&2 || { rm -rf -- "$target" 2>/dev/null || true; die "建工作树失败"; }
 fi
 
 # 未跟踪的规则文件不会随 git worktree add 带过来，这里手动补一份。
@@ -95,10 +162,7 @@ fi
 for rel in AGENTS.md GEMINI.md CLAUDE.md; do
   if [ -L "$ROOT/$rel" ]; then
     printf 'worktree-new: %s 是软链，未复制到新工作树（避免把私有规则展开成副本）\n' "$ROOT/$rel" >&2
-  # -e 对悬空软链返回假，但它确实是目标分支跟踪的文件，不能覆盖（-L 也查一次）。
   elif [ -f "$ROOT/$rel" ] && [ ! -e "$target/$rel" ] && [ ! -L "$target/$rel" ]; then
-    # 先在同一目录用 mktemp 建 0600 的临时文件再改名：共享目录若带默认 ACL，
-    # umask 077 不起作用，cp 直接写目标会按 ACL 建成组可读。mktemp 建的是 0600。
     if dst_tmp="$(mktemp "$target/$rel.XXXXXX")"; then
       if cp -- "$ROOT/$rel" "$dst_tmp" && chmod 600 "$dst_tmp" 2>/dev/null; then
         mv -- "$dst_tmp" "$target/$rel" || { rm -f "$dst_tmp"; printf 'worktree-new: 放置 %s 失败\n' "$rel" >&2; }
@@ -111,4 +175,6 @@ for rel in AGENTS.md GEMINI.md CLAUDE.md; do
   fi
 done
 
+# 同一套件按仓库挂载的 Skill 与验证入口不进版本库时不会自动出现在新树；
+# 需要就先提交进仓库（或在新树重跑 ccf-init / project-init）。这里不悄悄复制未跟踪目录。
 printf '%s\n' "$target"

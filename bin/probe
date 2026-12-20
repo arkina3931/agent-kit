@@ -83,9 +83,9 @@ while IFS= read -r name; do
     frontend|gemini-*)
       full="$(ak_gemini_id "$m" "$e" 2>/dev/null)"
       if [ -z "$GEMINI_SLUGS" ]; then
-        warn "$name: 拿不到 agy 模型列表，状态未知（$full）"
+        warn "$name: [configured=$full] [client-discovered=unknown] [orca-effective=unknown] 拿不到 agy 模型列表"
       elif printf '%s\n' "$GEMINI_SLUGS" | grep -qx "$full"; then
-        pass "$name: $full"
+        pass "$name: [configured=$full] [client-discovered=yes] [orca-effective=unknown（需真实回执核实）]"
       else
         fail "$name: $full 不在 agy 可用模型里。改 models.env 的 $mvar / $evar"
         printf '%s\n' "$GEMINI_SLUGS" | grep -i "^${m}-" | head -5 | sed 's/^/          可用：/'
@@ -93,9 +93,9 @@ while IFS= read -r name; do
       ;;
     *)
       if [ -z "$CODEX_SLUGS" ]; then
-        warn "$name: 拿不到 codex 模型列表（无缓存或 CLI 未装），状态未知（$m $e）"
+        warn "$name: [configured=$m $e] [client-discovered=unknown] [orca-effective=unknown] 拿不到 codex 模型列表"
       elif printf '%s\n' "$CODEX_SLUGS" | grep -qx "$m"; then
-        pass "$name: $m $e"
+        pass "$name: [configured=$m $e] [client-discovered=yes] [orca-effective=unknown（需真实回执核实）]"
       else
         fail "$name: $m 不在 codex 可用模型里。改 models.env 的 $mvar"
         printf '%s\n' "$CODEX_SLUGS" | head -6 | sed 's/^/          可用：/'
@@ -122,7 +122,7 @@ fi
 
 # ---- 2. 引擎与依赖 -------------------------------------------------------
 head2 "引擎与依赖"
-for c in codex agy jq bwrap git; do
+for c in codex agy jq bwrap git python3 flock; do
   if command -v "$c" >/dev/null 2>&1; then pass "$c"; else
     case "$c" in
       bwrap) fail "bwrap 缺失：agy-ask 的只读沙箱装不上" ;;
@@ -150,7 +150,7 @@ fi
 
 # ---- 3. 脚本与规则 -------------------------------------------------------
 head2 "派活脚本与规则"
-for s in agy-ask codex-worker orca-worker codex-review worktree-new project-init ccf-init slot orca-status orca-fanout rules-lint; do
+for s in agy-ask codex-worker orca-worker codex-review worktree-new project-init ccf-init slot orca-status orca-fanout orca-accept rules-lint; do
   if [ -x "$KIT/bin/$s" ]; then pass "$s"; else fail "$s 缺失或不可执行"; fi
 done
 [ -f "$KIT/schemas/review.json" ] && pass "review schema" || fail "review schema 缺失"
@@ -305,10 +305,28 @@ fmt_count() {
   local total="$1" manual="$2"
   if [ "$manual" -gt 0 ]; then printf '%s(+%s manual)' "$total" "$manual"; else printf '%s' "$total"; fi
 }
-printf '  info  claude=%s  gemini=%s  codex=%s\n' \
+printf '  info  全局 Skill：claude=%s  gemini=%s  codex=%s\n' \
   "$(fmt_count "$(count_skills "$claude_skills")" "$(count_skills "$claude_manual")")" \
   "$(fmt_count "$(count_skills "$gemini_skills")" "$(count_skills "$gemini_manual")")" \
   "$(fmt_count "$(count_skills "$codex_skills")" "$(count_skills "$codex_manual")")"
+
+# 同步按当前启动路径检查项目级 Skill（项目级优先于全局同名 Skill，提醒保持非阻断）
+proj_agents_skills="$(list_skills "$PWD/.agents/skills")"
+proj_claude_skills="$(list_skills "$PWD/.claude/skills")"
+if [ -n "$proj_agents_skills" ] || [ -n "$proj_claude_skills" ]; then
+  printf '  info  项目级 Skill（%s）：.agents/skills=%s  .claude/skills=%s\n' \
+    "$PWD" "$(count_skills "$proj_agents_skills")" "$(count_skills "$proj_claude_skills")"
+  for ps in $proj_agents_skills; do
+    if printf '%s\n' "$codex_skills" "$gemini_skills" | grep -qx "$ps"; then
+      warn "项目级 .agents/skills/$ps 与全局同名（将按客户端项目优先级覆盖全局，注意核对版本）"
+    fi
+  done
+  for ps in $proj_claude_skills; do
+    if printf '%s\n' "$claude_skills" | grep -qx "$ps"; then
+      warn "项目级 .claude/skills/$ps 与全局同名（注意核对优先级与归属）"
+    fi
+  done
+fi
 
 if [ "$claude_auto" -gt 3 ]; then
   warn "claude 有 $claude_auto 个自动触发类 Skill（手动类不计）：元信息常驻上下文，主控按 Token 计费，建议只留调度类"
@@ -368,17 +386,17 @@ case "$WORKER_BACKEND" in
     ;;
 esac
 
-# ---- 4. 真实调用 ---------------------------------------------------------
+# ---- 4. 真实调用（live-tested 能力态） -----------------------------------
 if [ "$DEEP" -eq 1 ]; then
-  head2 "真实调用（花钱，慎用）"
+  head2 "真实调用（live-tested，花钱，慎用）"
   d="$(mktemp -d)"; git -C "$d" init -q 2>/dev/null; printf 'x=1\n' >"$d/a.py"
   if "$KIT/bin/agy-ask" --raw --timeout 240 "$d" "只回答两个字：收到。" 2>/dev/null | grep -q '收到'; then
-    pass "agy-ask"
+    pass "agy-ask [live-tested=pass]"
   else
     fail "agy-ask 没按预期回复（看 $KIT/state/agy 最新日志）"
   fi
   if "$KIT/bin/codex-worker" --readonly --effort low --timeout 300 "$d" "只回答两个字：收到。不要看也不要改任何文件。" 2>/dev/null | grep -q '收到'; then
-    pass "codex-worker"
+    pass "codex-worker [live-tested=pass]"
   else
     fail "codex-worker 没按预期回复（看 $KIT/state/codex 最新日志）"
   fi

@@ -11,8 +11,7 @@
 ## 实现
 
 - 前端目录（`frontend/`、`src/components/`、`src/pages/`、`src/styles/` 等）和视觉样式归 Antigravity。简报没明确升级给你就不动。
-- 内部实现按数据契约、可复现反例、并发不变量和迁移需求来选择。只在授权范围内修同源问题，其余列清单；不双写、不并存、不留没有依据的兼容开关。
-- 锁、重试、兼容层、兜底要有真实事故、数据契约或接口文档作依据才加。没有依据的防御性 try/catch 和空值检查不加。
+- 内部实现按数据契约、可复现反例、并发不变量和迁移需求选择；**授权边界优先于同类全改**，只修授权范围内的同源问题，其余列清单；没有依据的兼容开关、双写与防御性兜底（空值检查、宽泛 try/catch、锁或重试）不加。
 - 改了接口或前端依赖的数据，读一遍真实返回：接口用 `curl`；页面用 Orca 内嵌浏览器（`orca tab create --url <地址> --worktree path:$PWD`，再 `orca get --what text --selector <选择器> --worktree path:$PWD` 或 `orca snapshot --worktree path:$PWD`）。
 
 ## 收尾自检
@@ -70,9 +69,9 @@
 ### 复审规则
 
 - 首轮独立找问题。复审读取上一轮未关闭项和本轮新增差异，**不得因为「上一轮提过」就忽略仍未修复的问题**。
-- 对上一轮每一条 finding，在 `previous` 里按 `ref` 给出 `fixed`、`still_present` 或 `needs_check` 及可核对证据。只有读了当前候选、给出文件/行号或命令输出，才能写 `fixed`。
-- 仍存在或无法证明已修复的旧阻断项继续阻断，不因本轮没写新 finding 而通过。
-- 新 finding 与旧 finding 按根因去重，不按标题相似与否。真正已修复的旧项可以不再列入新 `findings`，但必须在 `previous` 里交代。
+- 对上一轮每一条 finding，在 `previous` 里按 `ref` 给出 `fixed`、`false_positive`、`still_present` 或 `needs_check` 及非空可核验证据。只有当前候选确有改动且给出真实存在的文件/行号或命令输出，才能写 `fixed`；候选未变但确属误报时用 `false_positive` 并附可复现反证；重大不确定项标 `needs_check` 单列待核。
+- 仍存在或无法证明关闭的旧阻断项继续阻断，不因本轮没写新 finding 而通过。核心契约要求与评测泄漏同时由独立确定性检查守门。
+- 新 finding 与旧 finding 按根因去重，不按标题相似与否。真正已关闭的旧项可以不再列入新 `findings`，但必须在 `previous` 里交代。
 <!-- review-policy:end -->
 
 ## 不确定时

@@ -144,8 +144,12 @@ else
   if [ "$DRY" -eq 1 ]; then
     say "  [dry] 追加 PATH 行到 ~/.bashrc：$line"
   else
-    printf '\n# agent-kit 三模型派活脚本\n%s\n' "$line" >>"$HOME/.bashrc"
-    say "  ok 已追加到 ~/.bashrc（新终端生效，当前终端执行 source ~/.bashrc）"
+    if printf '\n# agent-kit 三模型派活脚本\n%s\n' "$line" >>"$HOME/.bashrc" 2>/dev/null; then
+      say "  ok 已追加到 ~/.bashrc（新终端生效，当前终端执行 source ~/.bashrc）"
+    else
+      say "  !! 写入 ~/.bashrc 失败（文件只读或无权限）"
+      bad=$((bad + 1))
+    fi
   fi
 fi
 

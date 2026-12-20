@@ -1,0 +1,435 @@
+#!/usr/bin/env bash
+# orca-accept — 独立验收/报告/批准证据生成器（在 worker 不可覆盖的位置原子落盘）。
+#
+# 设计要点：
+#   - 从受信任的基准检查注册表（--registry）按 --check-id 加载固定参数与通过条件；
+#     绝不执行来自任务简报的自由文本命令。
+#   - 区分三类依赖证据：
+#       accepted  默认实现依赖：运行可信检查，保存原始退出码、候选摘要、输入摘要与产物摘要；
+#                 仅当退出码匹配预期且全部产物可读时标记 passed=true。
+#       reported  报告类依赖（如缺陷分析、科研负结果报告）：检查可失败或结果无提升，
+#                 但只要报告文件存在且完整可读（--report-file），仍产出 reportValid=true，
+#                 供声明 `:reported` 的下游继续推进，同时阻止 `:accepted` 下游误用。
+#       approved  高成本/对外发布动作：先核验同一 (run, task, dispatch, candidate) 已有通过的
+#                 accepted 记录，再写入逐动作批准人、批准动作与可选预算上限。
+#   - 可用 --snapshot-tree 把已验证的工作树变动导出为只读不可变补丁/清单快照，
+#     供下游在只读状态下消费上游成果，不为传递成果擅自提交、合并或共享可写目录。
+#
+# 检查注册表格式（JSON）：
+#   {
+#     "version": "1.0",
+#     "checks": {
+#       "unit-tests": {
+#         "version": "1",
+#         "argv": ["pytest", "-q"],
+#         "expectExit": 0
+#       }
+#     }
+#   }
+#
+# 用法：
+#   orca-accept --run <run> --task <task> --dispatch <disp> \
+#     --registry <checks.json> --check-id <id> [--tree <dir>] [--artifact <path>...] [--json]
+#   orca-accept --kind reported --run <run> --task <task> --dispatch <disp> \
+#     --report-file <path> [--registry <checks.json> --check-id <id>] [--tree <dir>] [--json]
+#   orca-accept --kind approved --run <run> --task <task> --dispatch <disp> \
+#     --approve-by <who> --action <action> [--budget <limit>] [--json]
+#
+# 退出码：0 证据已写入且满足目标口径；4 检查运行完成但未通过（已写入 passed=false 记录）；
+#         1 参数/注册表错误；2 系统/写盘错误。
+
+set -uo pipefail
+umask 077
+
+KIT="${AGENT_KIT:-$HOME/.agent-kit}"
+STATE="$KIT/state/orca"
+ACC_DIR="$STATE/acceptance"
+ART_DIR="$STATE/artifacts"
+TASK_DIR="$STATE/tasks"
+AK_PROG="orca-accept"
+
+die() { printf 'orca-accept: %s\n' "$*" >&2; exit 1; }
+fail2() { printf 'orca-accept: %s\n' "$*" >&2; exit 2; }
+usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
+
+KIND="accepted"
+RUN_ID=""
+TASK_ID=""
+DISPATCH_ID=""
+REGISTRY=""
+CHECK_ID=""
+TREE=""
+SPEC_SHA=""
+REPORT_FILE=""
+APPROVE_BY=""
+APPROVE_ACTION=""
+BUDGET=""
+SNAPSHOT_TREE=0
+JSON_OUT=0
+TIMEOUT=1800
+ARTIFACTS=()
+INPUTS=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --kind) [ $# -ge 2 ] || die "--kind 需要参数"; KIND="$2"; shift 2 ;;
+    --run) [ $# -ge 2 ] || die "--run 需要参数"; RUN_ID="$2"; shift 2 ;;
+    --task) [ $# -ge 2 ] || die "--task 需要参数"; TASK_ID="$2"; shift 2 ;;
+    --dispatch) [ $# -ge 2 ] || die "--dispatch 需要参数"; DISPATCH_ID="$2"; shift 2 ;;
+    --registry) [ $# -ge 2 ] || die "--registry 需要参数"; REGISTRY="$2"; shift 2 ;;
+    --check-id) [ $# -ge 2 ] || die "--check-id 需要参数"; CHECK_ID="$2"; shift 2 ;;
+    --tree) [ $# -ge 2 ] || die "--tree 需要参数"; TREE="$2"; shift 2 ;;
+    --spec-sha) [ $# -ge 2 ] || die "--spec-sha 需要参数"; SPEC_SHA="$2"; shift 2 ;;
+    --artifact) [ $# -ge 2 ] || die "--artifact 需要参数"; ARTIFACTS+=("$2"); shift 2 ;;
+    --input) [ $# -ge 2 ] || die "--input 需要参数"; INPUTS+=("$2"); shift 2 ;;
+    --report-file) [ $# -ge 2 ] || die "--report-file 需要参数"; REPORT_FILE="$2"; shift 2 ;;
+    --approve-by) [ $# -ge 2 ] || die "--approve-by 需要参数"; APPROVE_BY="$2"; shift 2 ;;
+    --action) [ $# -ge 2 ] || die "--action 需要参数"; APPROVE_ACTION="$2"; shift 2 ;;
+    --budget) [ $# -ge 2 ] || die "--budget 需要参数"; BUDGET="$2"; shift 2 ;;
+    --snapshot-tree) SNAPSHOT_TREE=1; shift ;;
+    --timeout) [ $# -ge 2 ] || die "--timeout 需要参数"; TIMEOUT="$2"; shift 2 ;;
+    --json) JSON_OUT=1; shift ;;
+    -h|--help) usage ;;
+    -*) die "未知选项 $1（-h 看用法）" ;;
+    *) die "多余参数 $1（-h 看用法）" ;;
+  esac
+done
+
+case "$KIND" in
+  accepted|reported|approved) ;;
+  *) die "--kind 只能是 accepted | reported | approved" ;;
+esac
+[ -n "$RUN_ID" ] || die "缺少 --run"
+[ -n "$TASK_ID" ] || die "缺少 --task"
+[ -n "$DISPATCH_ID" ] || die "缺少 --dispatch"
+case "$TASK_ID" in */*|.*|'') die "--task 不合法：$TASK_ID" ;; esac
+case "$DISPATCH_ID" in */*|.*|'') die "--dispatch 不合法：$DISPATCH_ID" ;; esac
+case "$TIMEOUT" in ''|*[!0-9]*) die "--timeout 必须是整数秒" ;; esac
+
+command -v python3 >/dev/null 2>&1 || die "找不到 python3"
+command -v jq >/dev/null 2>&1 || die "找不到 jq"
+
+. "$KIT/lib.sh"
+
+# 若未传 --spec-sha，自动从本地 Task 记录读取绑定摘要
+if [ -z "$SPEC_SHA" ] && [ -f "$TASK_DIR/$TASK_ID.json" ]; then
+  SPEC_SHA="$(jq -r '.specSha256 // empty' "$TASK_DIR/$TASK_ID.json" 2>/dev/null || true)"
+fi
+
+if [ -n "$TREE" ]; then
+  [ -d "$TREE" ] || die "--tree 目录不存在：$TREE"
+  TREE="$(cd "$TREE" && pwd -P)"
+fi
+
+mkdir -p "$ACC_DIR" "$ART_DIR" || fail2 "建不了验收存储目录：$ACC_DIR"
+chmod 700 "$STATE" "$ACC_DIR" "$ART_DIR" 2>/dev/null || true
+
+# ---- approved 模式：必须基于已通过且绑定的 accepted 记录 --------------------
+if [ "$KIND" = "approved" ]; then
+  [ -n "$APPROVE_BY" ] || die "--kind approved 必须指定 --approve-by <批准人>"
+  [ -n "$APPROVE_ACTION" ] || die "--kind approved 必须指定 --action <具体动作>"
+  existing="$ACC_DIR/$TASK_ID.json"
+  [ -f "$existing" ] || die "缺少已通过的验收记录（$existing），不能批准未验收任务"
+  out_tmp="$(mktemp "$ACC_DIR/.acc.XXXXXX")" || fail2 "建不了临时文件"
+  python3 - "$existing" "$out_tmp" "$RUN_ID" "$TASK_ID" "$DISPATCH_ID" "$SPEC_SHA" \
+    "$APPROVE_BY" "$APPROVE_ACTION" "$BUDGET" <<'PY'
+import datetime, hashlib, json, os, sys
+
+(existing_p, out_p, run_id, task_id, disp_id, spec_sha,
+ approve_by, action, budget) = sys.argv[1:10]
+rec = json.load(open(existing_p, "r", encoding="utf-8"))
+if rec.get("passed") is not True or rec.get("kind") not in ("accepted", "approved"):
+    sys.stderr.write("orca-accept: 现有记录未通过验收，拒绝批准\n")
+    sys.exit(1)
+if rec.get("runId") != run_id or rec.get("taskId") != task_id or rec.get("dispatchId") != disp_id:
+    sys.stderr.write("orca-accept: 现有验收记录与当前 (run, task, dispatch) 不一致，拒绝批准\n")
+    sys.exit(1)
+if spec_sha and rec.get("specSha256") and rec.get("specSha256") != spec_sha:
+    sys.stderr.write("orca-accept: 现有验收记录的 specSha256 已过期，拒绝批准\n")
+    sys.exit(1)
+# 核验已记录产物依然可读且未篡改
+for art in rec.get("artifacts", []):
+    p = art.get("path", "")
+    want = art.get("sha256", "")
+    if not p or not os.path.isfile(p):
+        sys.stderr.write(f"orca-accept: 已验收产物缺失：{p}\n")
+        sys.exit(1)
+    got = hashlib.sha256(open(p, "rb").read()).hexdigest()
+    if want and got != want:
+        sys.stderr.write(f"orca-accept: 已验收产物摘要变化：{p}\n")
+        sys.exit(1)
+
+rec["kind"] = "approved"
+rec["approved"] = True
+rec["approvedBy"] = approve_by
+rec["approvedAction"] = action
+if budget:
+    rec["budget"] = budget
+rec["approvedAt"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+open(out_p, "w", encoding="utf-8").write(json.dumps(rec, ensure_ascii=False, indent=2) + "\n")
+PY
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f -- "$out_tmp"
+    exit "$rc"
+  fi
+  chmod 600 "$out_tmp" 2>/dev/null || true
+  cp -- "$out_tmp" "$ACC_DIR/${TASK_ID}-${DISPATCH_ID}.json" 2>/dev/null || true
+  chmod 600 "$ACC_DIR/${TASK_ID}-${DISPATCH_ID}.json" 2>/dev/null || true
+  mv -f -- "$out_tmp" "$ACC_DIR/$TASK_ID.json" || { rm -f -- "$out_tmp"; fail2 "写入批准记录失败"; }
+  if [ "$JSON_OUT" -eq 1 ]; then cat -- "$ACC_DIR/$TASK_ID.json"; fi
+  exit 0
+fi
+
+# ---- accepted / reported 模式：执行受信任检查或校验报告并原子落盘 ----------
+if [ "$KIND" = "accepted" ]; then
+  [ -n "$REGISTRY" ] || die "--kind accepted 必须指定受信任的 --registry <checks.json>"
+  [ -n "$CHECK_ID" ] || die "--kind accepted 必须指定 --check-id <id>"
+fi
+if [ "$KIND" = "reported" ]; then
+  [ -n "$REPORT_FILE" ] || die "--kind reported 必须指定 --report-file <报告路径>"
+  [ -f "$REPORT_FILE" ] || die "报告文件不存在：$REPORT_FILE"
+fi
+if [ -n "$REGISTRY" ]; then
+  [ -f "$REGISTRY" ] || die "检查注册表不存在：$REGISTRY"
+  REGISTRY="$(cd "$(dirname "$REGISTRY")" && pwd -P)/$(basename "$REGISTRY")"
+fi
+
+out_tmp="$(mktemp "$ACC_DIR/.acc.XXXXXX")" || fail2 "建不了临时文件"
+ARTIFACTS_JSON="$(printf '%s\n' "${ARTIFACTS[@]+"${ARTIFACTS[@]}"}" | jq -Rn '[inputs | select(length > 0)]')"
+INPUTS_JSON="$(printf '%s\n' "${INPUTS[@]+"${INPUTS[@]}"}" | jq -Rn '[inputs | select(length > 0)]')"
+
+python3 - "$out_tmp" "$KIND" "$RUN_ID" "$TASK_ID" "$DISPATCH_ID" "$SPEC_SHA" \
+  "$REGISTRY" "$CHECK_ID" "$TREE" "$REPORT_FILE" "$SNAPSHOT_TREE" \
+  "$ART_DIR" "$ARTIFACTS_JSON" "$INPUTS_JSON" "$TIMEOUT" <<'PY'
+import datetime, hashlib, json, os, stat, subprocess, sys
+
+(out_p, kind, run_id, task_id, disp_id, spec_sha,
+ registry_p, check_id, tree, report_file, snap_flag_s,
+ art_root, artifacts_json, inputs_json, timeout_s) = sys.argv[1:16]
+
+snap_flag = (snap_flag_s == "1")
+timeout_sec = int(timeout_s)
+artifact_paths = json.loads(artifacts_json)
+input_paths = json.loads(inputs_json)
+now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+def sha256_file(p):
+    h = hashlib.sha256()
+    size = 0
+    with open(p, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    return size, h.hexdigest()
+
+def compute_tree_candidate_sha(d):
+    if not d:
+        return "", ""
+    p_top = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if p_top.returncode != 0:
+        return d, ""
+    root = os.path.realpath(p_top.stdout.strip())
+    h = hashlib.sha256()
+    head = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    h.update((head.stdout.strip() if head.returncode == 0 else "NO_HEAD").encode("utf-8"))
+    h.update(b"\0DIFF\0")
+    diff = subprocess.run(["git", "-C", root, "--no-pager", "-c", "color.ui=false", "diff", "HEAD", "--"],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if diff.returncode == 0:
+        h.update(diff.stdout)
+    untr = subprocess.run(["git", "-C", root, "ls-files", "--others", "--exclude-standard", "-z"],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if untr.returncode == 0:
+        for rel_b in sorted(x for x in untr.stdout.split(b"\0") if x):
+            rel = rel_b.decode("utf-8", errors="surrogateescape")
+            full = os.path.join(root, rel)
+            if os.path.isfile(full):
+                sz, dig = sha256_file(full)
+                h.update(f"U\t{rel}\t{sz}\t{dig}\n".encode("utf-8", errors="surrogateescape"))
+    return root, h.hexdigest()
+
+def compute_input_sha(paths):
+    if not paths:
+        return ""
+    h = hashlib.sha256()
+    for p in sorted(paths):
+        real = os.path.realpath(p)
+        if not os.path.isfile(real):
+            sys.stderr.write(f"orca-accept: 输入文件不存在：{p}\n")
+            sys.exit(1)
+        sz, dig = sha256_file(real)
+        h.update(f"{real}\t{sz}\t{dig}\n".encode("utf-8", errors="surrogateescape"))
+    return h.hexdigest()
+
+project_root, candidate_sha = compute_tree_candidate_sha(tree)
+input_sha = compute_input_sha(input_paths)
+
+# 加载受信任检查定义
+check_version = ""
+registry_sha = ""
+raw_exit = None
+check_stdout = ""
+check_stderr = ""
+check_passed = False
+
+if registry_p and check_id:
+    _, registry_sha = sha256_file(registry_p)
+    try:
+        reg = json.load(open(registry_p, "r", encoding="utf-8"))
+    except Exception as exc:
+        sys.stderr.write(f"orca-accept: 注册表 JSON 解析失败：{exc}\n")
+        sys.exit(1)
+    checks = reg.get("checks")
+    if not isinstance(checks, dict) or check_id not in checks:
+        sys.stderr.write(f"orca-accept: 注册表 {registry_p} 中找不到检查编号：{check_id}\n")
+        sys.exit(1)
+    chk = checks[check_id]
+    argv = chk.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
+        sys.stderr.write(f"orca-accept: 检查 {check_id} 缺少合法的 argv 字符串数组\n")
+        sys.exit(1)
+    expect_exit = int(chk.get("expectExit", 0))
+    check_version = str(chk.get("version", reg.get("version", "1")))
+    cwd = project_root or tree or os.getcwd()
+    try:
+        proc = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, timeout=timeout_sec)
+        raw_exit = proc.returncode
+        check_stdout = proc.stdout[-4000:]
+        check_stderr = proc.stderr[-4000:]
+        check_passed = (raw_exit == expect_exit)
+    except subprocess.TimeoutExpired:
+        raw_exit = 124
+        check_stderr = f"timeout after {timeout_sec}s"
+        check_passed = False
+    except OSError as exc:
+        raw_exit = 127
+        check_stderr = str(exc)
+        check_passed = False
+
+# 校验并记录所有显式声明的产物
+artifacts = []
+for ap in artifact_paths:
+    real = os.path.realpath(ap)
+    if not os.path.isfile(real):
+        sys.stderr.write(f"orca-accept: 声明的产物文件不存在：{ap}\n")
+        sys.exit(1)
+    sz, dig = sha256_file(real)
+    artifacts.append({"path": real, "bytes": sz, "sha256": dig, "role": "artifact"})
+
+# 若要求生成只读不可变工作树快照，供下游消费上游成果
+if snap_flag and project_root:
+    snap_dir = os.path.join(art_root, f"{task_id}-{disp_id}")
+    if os.path.exists(snap_dir):
+        # 已有旧只读快照先恢复写权限再覆盖重生成
+        for r, ds, fs in os.walk(snap_dir):
+            os.chmod(r, 0o700)
+            for fn in fs:
+                os.chmod(os.path.join(r, fn), 0o600)
+    os.makedirs(snap_dir, exist_ok=True)
+    patch_p = os.path.join(snap_dir, "candidate.patch")
+    manifest_p = os.path.join(snap_dir, "manifest.json")
+    diff_res = subprocess.run(["git", "-C", project_root, "--no-pager", "-c", "color.ui=false", "diff", "HEAD", "--"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    patch_bytes = bytearray(diff_res.stdout if diff_res.returncode == 0 else b"")
+    untr = subprocess.run(["git", "-C", project_root, "ls-files", "--others", "--exclude-standard", "-z"],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    untr_files = []
+    if untr.returncode == 0:
+        for rel_b in sorted(x for x in untr.stdout.split(b"\0") if x):
+            rel = rel_b.decode("utf-8", errors="surrogateescape")
+            untr_files.append(rel)
+            ud = subprocess.run(["git", "-C", project_root, "diff", "--no-index", "--no-color", "--", "/dev/null", rel],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            patch_bytes.extend(ud.stdout)
+    open(patch_p, "wb").write(bytes(patch_bytes))
+    psz, pdig = sha256_file(patch_p)
+    open(manifest_p, "w", encoding="utf-8").write(json.dumps({
+        "runId": run_id, "taskId": task_id, "dispatchId": disp_id,
+        "worktree": project_root, "candidateSha": candidate_sha,
+        "patchSha256": pdig, "patchBytes": psz, "untrackedFiles": untr_files,
+        "createdAt": now_iso,
+    }, ensure_ascii=False, indent=2) + "\n")
+    msz, mdig = sha256_file(manifest_p)
+    # 设为只读不可变（0444/0500 对同用户去除写权限，防止下游修改）
+    os.chmod(patch_p, 0o400)
+    os.chmod(manifest_p, 0o400)
+    os.chmod(snap_dir, 0o500)
+    artifacts.append({"path": patch_p, "bytes": psz, "sha256": pdig, "role": "snapshot_patch"})
+    artifacts.append({"path": manifest_p, "bytes": msz, "sha256": mdig, "role": "snapshot_manifest"})
+
+report_valid = False
+report_meta = None
+if report_file:
+    real_rep = os.path.realpath(report_file)
+    if not os.path.isfile(real_rep):
+        sys.stderr.write(f"orca-accept: 报告文件不存在：{report_file}\n")
+        sys.exit(1)
+    rsz, rdig = sha256_file(real_rep)
+    report_valid = (rsz > 0)
+    report_meta = {"path": real_rep, "bytes": rsz, "sha256": rdig}
+    artifacts.append({"path": real_rep, "bytes": rsz, "sha256": rdig, "role": "report"})
+
+if kind == "accepted":
+    passed = bool(check_passed)
+    verdict = "passed" if passed else "failed"
+else:
+    passed = bool(check_passed) if (registry_p and check_id) else False
+    verdict = "reported" if report_valid else "invalid_report"
+
+record = {
+    "schemaVersion": 1,
+    "kind": kind,
+    "project": project_root,
+    "runId": run_id,
+    "taskId": task_id,
+    "dispatchId": disp_id,
+    "specSha256": spec_sha,
+    "candidateSha": candidate_sha,
+    "inputSha": input_sha,
+    "checkId": check_id,
+    "checkVersion": check_version,
+    "registrySha256": registry_sha,
+    "exitCode": raw_exit,
+    "passed": passed,
+    "reportValid": report_valid or passed,
+    "verdict": verdict,
+    "artifacts": artifacts,
+    "report": report_meta,
+    "stdoutTail": check_stdout,
+    "stderrTail": check_stderr,
+    "createdAt": now_iso,
+}
+
+open(out_p, "w", encoding="utf-8").write(json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+if kind == "accepted" and not passed:
+    sys.exit(4)
+if kind == "reported" and not report_valid:
+    sys.exit(4)
+sys.exit(0)
+PY
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 4 ]; then
+  rm -f -- "$out_tmp"
+  exit "$rc"
+fi
+chmod 600 "$out_tmp" 2>/dev/null || true
+cp -- "$out_tmp" "$ACC_DIR/${TASK_ID}-${DISPATCH_ID}.json" 2>/dev/null || true
+chmod 600 "$ACC_DIR/${TASK_ID}-${DISPATCH_ID}.json" 2>/dev/null || true
+mv -f -- "$out_tmp" "$ACC_DIR/$TASK_ID.json" || { rm -f -- "$out_tmp"; fail2 "写入验收记录失败"; }
+
+if [ "$JSON_OUT" -eq 1 ]; then
+  cat -- "$ACC_DIR/$TASK_ID.json"
+else
+  v="$(jq -r '.verdict' "$ACC_DIR/$TASK_ID.json")"
+  printf 'orca-accept: task=%s dispatch=%s kind=%s verdict=%s exit=%s -> %s\n' \
+    "$TASK_ID" "$DISPATCH_ID" "$KIND" "$v" "$(jq -r '.exitCode // "-"' "$ACC_DIR/$TASK_ID.json")" "$ACC_DIR/$TASK_ID.json"
+fi
+exit "$rc"

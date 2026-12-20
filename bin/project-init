@@ -5,16 +5,16 @@
 # 只有跑过本脚本的正式工程才加载规范。
 #
 # 各 CLI 读的文件：
-#   AGENTS.md   Codex 与 Antigravity 都读   路由块 + CODEX.md 纪律
+#   AGENTS.md   Codex 与 Antigravity 都读   路由块 + CODEX.md 执行纪律（审查分级仅在 codex-review 时加载）
 #   GEMINI.md   Antigravity                 GEMINI.md 全文
 #   CLAUDE.md   Claude Code                 CLAUDE.md 全文
 #
 # 保护与事务：
-#   - 只改 agent-kit:start / end 标记块之间的内容；标记外一个字不动。
+#   - 只改 agent-kit:start / end 标记块之间的内容；标记外逐字节不动（含无尾换行）。
 #   - 拒绝软链、拒绝重复/嵌套/不成对的标记；写前先整体校验标记与权限。
 #   - 多文件先在各自目录暂存，全部就绪后提交；提交失败整体回滚。
-#   - 已有文件权限与 0600 取交集（模板可能是私有内容），变更会明示。
-#   - .worktreeinclude 逐行记录是谁加的；不凭摘要变化猜所有权，也不整份删用户文件。
+#   - 原件备份独立于临时清理清单：回滚校验失败时保留原件副本并报告位置。
+#   - 记录原文件是否存在、原始权限、尾换行与托管行；卸载不删预存空文件，保留用户新增的重复行。
 #
 # 用法：
 #   project-init [选项] [<仓库>]
@@ -24,7 +24,7 @@
 #   --dry-run    只预演改动、归属与权限，不落盘（不建目录、不写锁）
 #   -h, --help
 #
-# 退出码：0 成功；1 参数或环境错误；2 校验或写入失败（原文件未改动/已回滚）。
+# 退出码：0 成功；1 参数或环境错误；2 校验或写入失败（原文件未改动/已回滚或保留可恢复副本）。
 
 set -uo pipefail
 
@@ -33,7 +33,7 @@ BLOCK="$KIT/templates/routing-block.md"
 RULE_CLAUDE="$KIT/rules/CLAUDE.md"
 RULE_CODEX="$KIT/rules/CODEX.md"
 RULE_GEMINI="$KIT/rules/GEMINI.md"
-VERSION="0.8.0-revamp"
+VERSION="0.9.0"
 REMOVE=0
 DRY=0
 REPO=""
@@ -54,16 +54,21 @@ done
 
 [ -n "$REPO" ] || REPO="$(pwd)"
 [ -d "$REPO" ] || die "目录不存在：$REPO"
-REPO="$(cd "$REPO" && pwd)"
+REPO="$(cd "$REPO" && pwd -P)"
 git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "$REPO 不是 git 仓库"
 ROOT="$(git -C "$REPO" rev-parse --show-toplevel)"
-GIT_DIR="$(cd "$ROOT" && cd "$(git -C "$ROOT" rev-parse --git-dir)" && pwd)"
+ROOT="$(cd "$ROOT" && pwd -P)"
+GIT_DIR="$(git -C "$ROOT" rev-parse --absolute-git-dir 2>/dev/null || (cd "$ROOT" && cd "$(git -C "$ROOT" rev-parse --git-dir)" && pwd -P))"
 WT_INCLUDE="$ROOT/.worktreeinclude"
 MANAGED="AGENTS.md GEMINI.md CLAUDE.md"
 STATE_DIR="$GIT_DIR/agent-kit"
 BRANCH="$(git -C "$ROOT" symbolic-ref --short -q HEAD 2>/dev/null || echo detached)"
 BRANCH_KEY="$(printf '%s' "$BRANCH" | sha1sum | cut -c1-12)"
-STATE_WT="$STATE_DIR/project-init-worktree-$BRANCH_KEY"
+STATE_JSON="$STATE_DIR/project-init-$BRANCH_KEY.json"
+LEGACY_STATE_WT="$STATE_DIR/project-init-worktree-$BRANCH_KEY"
+
+command -v python3 >/dev/null 2>&1 || die "找不到 python3"
+command -v jq >/dev/null 2>&1 || die "找不到 jq"
 
 for f in "$BLOCK" "$RULE_CLAUDE" "$RULE_CODEX" "$RULE_GEMINI"; do
   [ -f "$f" ] || die "缺少模板或规则文件：$f"
@@ -79,7 +84,7 @@ done
 START='<!-- agent-kit:start'
 END='<!-- agent-kit:end -->'
 
-# 临时文件清单用文件记而不是数组：new_tmp 常在 $(...) 子 shell 里调用，数组改动传不回来。
+# 普通临时文件清单（绝不包含原件备份！备份独立管理，回滚失败时必须保留）。
 TMP_LIST="$(mktemp "${TMPDIR:-/tmp}/project-init-list.XXXXXX")" || fail2 "建不了临时清单"
 cleanup() {
   [ -f "$TMP_LIST" ] || return 0
@@ -91,18 +96,41 @@ cleanup() {
 }
 trap cleanup EXIT
 
-new_tmp() { # <dir> <name> -> 创建独占临时文件并把路径打印到 stdout
+new_tmp() { # <dir> <name> -> 创建独占临时文件并登记到临时清理清单
   local dir="$1" prefix="$2" t
   t="$(mktemp "$dir/.${prefix}.XXXXXX")" || fail2 "建不了临时文件（$dir）"
   printf '%s\n' "$t" >>"$TMP_LIST"
   printf '%s\n' "$t"
 }
 
-# ---- 小工具 ----------------------------------------------------------------
-recorded() { local f="$1" k="$2"; [ -f "$f" ] && grep -qxF "$k" "$f"; }
-
-state_lines() { # 读旧 state 内容（可能不存在）
-  [ -f "$1" ] && cat -- "$1" || true
+# ---- 读取历史状态（优先新 JSON，兼容旧版 state 文件） ---------------------
+load_prev_state_json() {
+  if [ -s "$STATE_JSON" ] && jq -e 'type == "object"' "$STATE_JSON" >/dev/null 2>&1; then
+    cat -- "$STATE_JSON"
+    return 0
+  fi
+  # 兼容旧版：仅记录了 .worktreeinclude 归属
+  if [ -f "$LEGACY_STATE_WT" ]; then
+    python3 - "$LEGACY_STATE_WT" <<'PY'
+import json, sys
+lines = [l.strip() for l in open(sys.argv[1], encoding="utf-8").read().splitlines() if l.strip()]
+created = "created:worktreeinclude" in lines
+owned = [l.split("worktreeinclude:", 1)[1] for l in lines if l.startswith("worktreeinclude:")]
+print(json.dumps({
+    "version": 2,
+    "files": {},
+    "worktreeinclude": {
+        "preExisted": not created,
+        "origMode": "",
+        "origTrailingNewline": True,
+        "addedLeadingNewline": False,
+        "ownedLines": owned,
+    },
+}))
+PY
+    return 0
+  fi
+  printf '{"version":2,"files":{},"worktreeinclude":{"preExisted":false,"origMode":"","origTrailingNewline":true,"addedLeadingNewline":false,"ownedLines":[]}}\n'
 }
 
 # 标记校验：0 个或恰好一对 start 在 end 前；重复、嵌套、倒序、孤立的都拒绝。
@@ -123,7 +151,6 @@ validate_markers() { # <file>
     printf '  %s 的 agent-kit 标记顺序不对（start 在第 %s 行，end 在第 %s 行）\n' "${f#"$ROOT"/}" "$sline" "$eline" >&2
     return 1
   fi
-  # end 之后还有 start，或 start 之前还有 end，上面计数已能发现；再查块内嵌套
   if awk -v s="$START" -v e="$END" '
       index($0,s)==1 { inside=1; next }
       inside && index($0,e)==1 { inside=0; next }
@@ -136,12 +163,6 @@ validate_markers() { # <file>
   return 0
 }
 
-strict_mode() { # 新建文件：源模板权限与 umask 允许的权限取交集
-  local src="$1" src_mode umask_val
-  src_mode="$(stat -c '%a' "$src" 2>/dev/null || echo 644)"
-  umask_val="$(umask)"
-  printf '%03o\n' $(( 8#${src_mode} & ~(8#${umask_val}) & 8#777 ))
-}
 tighter_mode() { printf '%03o\n' $(( 8#$1 & 8#$2 )); }
 
 acl_snapshot() {
@@ -169,77 +190,137 @@ acl_restore() { # <snap> <file>；失败返回非零，调用方不得静默继�
 }
 
 # 把注入源折成标记块；剥掉源文件自己的边界标记。
-wrap_rule() { # <out> <src...>
-  local out="$1"; shift
+# AGENTS.md 中剔除 review-policy 块：审查分级仅在 codex-review 时加载，不常驻日常工作上下文。
+wrap_rule() { # <out> <strip_review_policy:0|1> <src...>
+  local out="$1" strip_rp="$2"; shift 2
   {
     printf '<!-- agent-kit:start version=%s -->\n' "$VERSION"
     local src
     for src in "$@"; do
-      grep -vE '^<!-- (agent-kit|orchestration-kit):(start|end)' "$src" || exit 1
+      if [ "$strip_rp" -eq 1 ]; then
+        awk '
+          /^<!-- (agent-kit|orchestration-kit):(start|end)/ { next }
+          /^<!-- review-policy:start -->/ {
+            in_rp = 1
+            print "（合并前审查分级仅在运行 `codex-review` 时按需加载，不常驻日常工作上下文。）"
+            next
+          }
+          /^<!-- review-policy:end -->/ { in_rp = 0; next }
+          in_rp { next }
+          { print }
+        ' "$src" || exit 1
+      else
+        grep -vE '^<!-- (agent-kit|orchestration-kit):(start|end)' "$src" || exit 1
+      fi
       printf '\n'
     done
     printf '<!-- agent-kit:end -->\n'
   } >"$out"
 }
 
-# 计算替换后的内容。若目标不存在，直接生成块；存在则先校验再替换/追加。
-render_replace() { # <target> <block_file> <out>
-  local target="$1" block="$2" out="$3" rc
-  if [ ! -e "$target" ]; then
-    cp -- "$block" "$out"; return $?
-  fi
-  awk -v start="$START" -v end="$END" -v src="$block" '
-    BEGIN {
-      while ((getline line < src) > 0) block = block line "\n"
-      placed = 0; inside = 0
-    }
-    index($0, start) == 1 {
-      if (inside) { exit 4 }
-      inside = 1
-      if (!placed) { printf "%s", block; placed = 1 }
-      next
-    }
-    inside && index($0, end) == 1 { inside = 0; next }
-    inside { next }
-    { print }
-    END {
-      if (inside) exit 4
-      if (!placed) {
-        if (NR > 0) print ""
-        printf "%s", block
-      }
-    }
-  ' "$target" >"$out"
-  rc=$?
-  return "$rc"
+# 字节精确替换/追加，并把分隔方式写到 meta_out（none | nl | dlnl | existing）
+render_replace() { # <target> <block_file> <out> <sep_out>
+  local target="$1" block="$2" out="$3" sep_out="$4"
+  python3 - "$target" "$block" "$out" "$sep_out" <<'PY'
+import os, sys
+
+target, block_path, out_path, sep_out = sys.argv[1:5]
+block = open(block_path, "rb").read()
+START = b"<!-- agent-kit:start"
+END = b"<!-- agent-kit:end -->"
+
+if not os.path.exists(target):
+    open(out_path, "wb").write(block)
+    open(sep_out, "w", encoding="utf-8").write("none\n")
+    sys.exit(0)
+
+raw = open(target, "rb").read()
+lines = raw.splitlines(keepends=True)
+s_idx = e_idx = None
+for i, ln in enumerate(lines):
+    if ln.startswith(START):
+        if s_idx is not None:
+            sys.exit(4)
+        s_idx = i
+    elif ln.startswith(END):
+        if e_idx is not None or s_idx is None:
+            sys.exit(4)
+        e_idx = i
+
+if s_idx is not None:
+    if e_idx is None:
+        sys.exit(4)
+    before = b"".join(lines[:s_idx])
+    after = b"".join(lines[e_idx + 1:])
+    # 如果原文件在 end 之后没有尾换行但原 end 行有换行，保持 block 原样
+    open(out_path, "wb").write(before + block + after)
+    open(sep_out, "w", encoding="utf-8").write("existing\n")
+    sys.exit(0)
+
+# 原文件尚无标记块：按原尾字节决定精确分隔符
+if len(raw) == 0:
+    sep = "none"
+    res = block
+elif raw.endswith(b"\n"):
+    sep = "nl"
+    res = raw + b"\n" + block
+else:
+    sep = "dlnl"
+    res = raw + b"\n\n" + block
+
+open(out_path, "wb").write(res)
+open(sep_out, "w", encoding="utf-8").write(sep + "\n")
+PY
 }
 
-render_remove() { # <target> <out>
-  local target="$1" out="$2" rc
-  awk -v start="$START" -v end="$END" '
-    { lines[NR] = $0 }
-    END {
-      s0 = 0; e0 = 0
-      for (i = 1; i <= NR; i++) {
-        if (s0 == 0 && index(lines[i], start) == 1) s0 = i
-        if (s0 > 0 && e0 == 0 && i > s0 && index(lines[i], end) == 1) e0 = i
-      }
-      if (s0 == 0 && e0 == 0) { for (i = 1; i <= NR; i++) print lines[i]; exit 0 }
-      if (s0 == 0 || e0 == 0) exit 4
-      # 注入时在块前加过一个空行；卸载时连同它一起去掉，避免留下多余空行。
-      skipblank = (s0 > 1 && lines[s0 - 1] ~ /^[[:space:]]*$/) ? s0 - 1 : 0
-      for (i = 1; i <= NR; i++) {
-        if (i >= s0 && i <= e0) continue
-        if (i == skipblank) continue
-        print lines[i]
-      }
-    }
-  ' "$target" >"$out"
-  rc=$?
-  return "$rc"
+# 字节精确卸载：按注入时记录的 sep 还原原始尾字节（保留无尾换行与预存空文件）
+render_remove() { # <target> <out> <sep> <orig_trailing_nl:true|false>
+  local target="$1" out="$2" sep="$3" orig_nl="$4"
+  python3 - "$target" "$out" "$sep" "$orig_nl" <<'PY'
+import sys
+
+target, out_path, sep, orig_nl = sys.argv[1:5]
+raw = open(target, "rb").read()
+START = b"<!-- agent-kit:start"
+END = b"<!-- agent-kit:end -->"
+lines = raw.splitlines(keepends=True)
+
+s_idx = e_idx = None
+for i, ln in enumerate(lines):
+    if s_idx is None and ln.startswith(START):
+        s_idx = i
+    elif s_idx is not None and e_idx is None and i > s_idx and ln.startswith(END):
+        e_idx = i
+
+if s_idx is None and e_idx is None:
+    open(out_path, "wb").write(raw)
+    sys.exit(0)
+if s_idx is None or e_idx is None:
+    sys.exit(4)
+
+before = b"".join(lines[:s_idx])
+after = b"".join(lines[e_idx + 1:])
+
+if after == b"":
+    if sep == "dlnl" and before.endswith(b"\n\n"):
+        before = before[:-2]
+    elif sep == "nl" and before.endswith(b"\n\n"):
+        before = before[:-1]
+    elif sep in ("", "unknown"):
+        # 旧记录兼容：去掉块前一个纯空行，但不强加不存在的尾换行
+        if before.endswith(b"\n\n"):
+            before = before[:-1]
+        if orig_nl == "false" and before.endswith(b"\n"):
+            before = before[:-1]
+else:
+    # 块后有用户内容时，只剥掉块前额外插入的一个纯空行
+    if before.endswith(b"\n\n"):
+        before = before[:-1]
+
+open(out_path, "wb").write(before + after)
+PY
 }
 
-# 去掉文件末尾多余空行？只在判断是否只剩空白时用，不改变保留内容。
 is_blank_file() { [ ! -s "$1" ] || [ -z "$(tr -d '[:space:]' <"$1")" ]; }
 
 # ---- 预检：所有目标标记与 ACL 条件 -----------------------------------------
@@ -249,21 +330,29 @@ for rel in $MANAGED; do
   fi
 done
 
-# ---- 生成暂存内容 ----------------------------------------------------------
-# 关联数组：ACTION[rel]=write|delete；STAGED[rel]；MODE[rel]；OLD_MODE[rel]；
-# EXISTED[rel]=1；ACL_SNAP[rel]；UID/GID。
-declare -A ACTION STAGED MODE OLD_MODE EXISTED ACL_SNAP OWNER_UID OWNER_GID
-declare -a ORDER_OF_OPS=()
-STAGE_DIR="$ROOT"
+if [ "$DRY" -eq 0 ]; then
+  mkdir -p "$STATE_DIR" || die "建不了状态目录：$STATE_DIR"
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  exec 9>>"$STATE_DIR/project-init.lock" || die "打不开锁文件"
+  flock 9 || die "拿不到 project-init 锁"
+fi
 
-stage_file() { # <rel> <content_src> ; 生成带权限/ACL 的暂存文件
-  local rel="$1" src="$2"
+PREV_STATE="$(load_prev_state_json)"
+
+# ---- 生成暂存内容 ----------------------------------------------------------
+declare -A ACTION STAGED MODE OLD_MODE EXISTED ACL_SNAP OWNER_UID OWNER_GID
+declare -A NEW_FILE_PRE NEW_FILE_ORIG_MODE NEW_FILE_ORIG_NL NEW_FILE_SEP
+declare -a ORDER_OF_OPS=()
+
+stage_file() { # <rel> <content_src> [override_mode]
+  local rel="$1" src="$2" override_mode="${3:-}"
   local target="$ROOT/$rel"
-  local dir="$STAGE_DIR" staged planned old_mode uid gid snap
+  local staged planned old_mode uid gid snap
   if [ -e "$target" ]; then
     old_mode="$(stat -c '%a' "$target" 2>/dev/null || echo 644)"
-    if [ "$rel" = ".worktreeinclude" ]; then
-      # 清单不是规则模板，保留原权限，不按 0600 收紧
+    if [ -n "$override_mode" ]; then
+      planned="$override_mode"
+    elif [ "$rel" = ".worktreeinclude" ]; then
       planned="$old_mode"
     else
       planned="$(tighter_mode "$old_mode" 600)"
@@ -279,7 +368,7 @@ stage_file() { # <rel> <content_src> ; 生成带权限/ACL 的暂存文件
     fi
   else
     old_mode=""
-    planned="600"
+    planned="${override_mode:-600}"
     uid=""; gid=""; snap=""
   fi
   if [ "$DRY" -eq 1 ]; then
@@ -311,59 +400,81 @@ stage_file() { # <rel> <content_src> ; 生成带权限/ACL 的暂存文件
 
 stage_delete() { # <rel>
   local rel="$1"
-  local target="$ROOT/$rel"
   ACTION["$rel"]="delete"
   EXISTED["$rel"]=1
   ORDER_OF_OPS+=("$rel")
 }
 
-# ---- 预演/写入：生成所有目标的暂存内容 -------------------------------------
-if [ "$DRY" -eq 0 ]; then
-  mkdir -p "$STATE_DIR" || die "建不了状态目录：$STATE_DIR"
-  exec 9>>"$STATE_DIR/project-init.lock" || die "打不开锁文件"
-  flock 9 || die "拿不到 project-init 锁"
-fi
-
-ADDED_WT_LINES=()
-WT_CREATED=0
-NEW_STATE_CONTENT=""
+WT_PRE_EXISTED="false"
+WT_ORIG_MODE=""
+WT_ORIG_NL="true"
+WT_ADDED_LEAD_NL="false"
+WT_OWNED_JSON="[]"
 
 if [ "$REMOVE" -eq 1 ]; then
   for rel in $MANAGED; do
     target="$ROOT/$rel"
     [ -f "$target" ] || continue
-    # 没有本套件标记：原地不动（不改变属主/ACL）
     grep -qF "$START" "$target" 2>/dev/null || continue
+    prev_pre="$(jq -r --arg k "$rel" 'if (.files[$k] | type == "object") and (.files[$k] | has("preExisted")) then (.files[$k].preExisted | tostring) else "unknown" end' <<<"$PREV_STATE")"
+    prev_mode="$(jq -r --arg k "$rel" '.files[$k].origMode // empty' <<<"$PREV_STATE")"
+    prev_nl="$(jq -r --arg k "$rel" 'if (.files[$k] | type == "object") and (.files[$k] | has("origTrailingNewline")) then (.files[$k].origTrailingNewline | tostring) else "true" end' <<<"$PREV_STATE")"
+    prev_sep="$(jq -r --arg k "$rel" '.files[$k].sep // "unknown"' <<<"$PREV_STATE")"
     content="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-rm-${rel//\//_}")"
-    render_remove "$target" "$content" || fail2 "$rel 标记解析失败，已中止"
-    if is_blank_file "$content"; then
-      stage_delete "$rel"
+    render_remove "$target" "$content" "$prev_sep" "$prev_nl" || fail2 "$rel 标记解析失败，已中止"
+    if [ ! -s "$content" ] || is_blank_file "$content"; then
+      if [ "$prev_pre" = "true" ]; then
+        # 原本就存在的文件（含预存空文件）：卸载时保留原文件，不擅自删除
+        stage_file "$rel" "$content" "$prev_mode"
+      else
+        stage_delete "$rel"
+      fi
     else
-      stage_file "$rel" "$content"
+      stage_file "$rel" "$content" "$prev_mode"
     fi
   done
 
-  # .worktreeinclude：只删记录在案、确实由本脚本加的行
+  # .worktreeinclude：只删除本脚本新增的单个对应行，保留用户后来新增的相同行与预存空文件
   if [ -f "$WT_INCLUDE" ]; then
-    old_content="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-wt-old")"
+    wt_pre="$(jq -r 'if (.worktreeinclude | type == "object") and (.worktreeinclude | has("preExisted")) then (.worktreeinclude.preExisted | tostring) else "true" end' <<<"$PREV_STATE")"
+    wt_orig_mode="$(jq -r '.worktreeinclude.origMode // empty' <<<"$PREV_STATE")"
+    wt_lead_nl="$(jq -r 'if (.worktreeinclude | type == "object") and (.worktreeinclude | has("addedLeadingNewline")) then (.worktreeinclude.addedLeadingNewline | tostring) else "false" end' <<<"$PREV_STATE")"
+    wt_owned="$(jq -c '.worktreeinclude.ownedLines // []' <<<"$PREV_STATE")"
     new_content="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-wt-new")"
-    cp -- "$WT_INCLUDE" "$old_content"
-    cp -- "$WT_INCLUDE" "$new_content"
-    removed_any=0
-    for rel in $MANAGED; do
-      if recorded "$STATE_WT" "worktreeinclude:$rel" && grep -qxF "$rel" "$new_content"; then
-        tmpf="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-wt-f")"
-        grep -vxF "$rel" "$new_content" >"$tmpf" 2>/dev/null || : >"$tmpf"
-        mv "$tmpf" "$new_content"
-        removed_any=1
-      fi
-    done
-    if [ "$removed_any" -eq 1 ]; then
-      if is_blank_file "$new_content" && recorded "$STATE_WT" "created:worktreeinclude"; then
+    removed_flag="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-wt-rmflag")"
+    python3 - "$WT_INCLUDE" "$new_content" "$removed_flag" "$wt_owned" "$wt_lead_nl" <<'PY'
+import json, sys
+
+src, dst, flag_path, owned_json, lead_nl = sys.argv[1:6]
+owned = json.loads(owned_json)
+raw = open(src, "rb").read()
+lines = raw.splitlines(keepends=True)
+
+removed_any = False
+# 对每个本脚本曾经新增的托管行，至多删除一条匹配行（保留用户后来新增的重复行）
+for entry in owned:
+    target_b = entry.encode("utf-8")
+    # 优先删首个完全匹配行（内容相同，至少保留其余副本）
+    for i, ln in enumerate(lines):
+        stripped = ln.rstrip(b"\r\n")
+        if stripped == target_b:
+            del lines[i]
+            removed_any = True
+            break
+
+out = b"".join(lines)
+if removed_any and lead_nl == "true" and out.endswith(b"\n") and not out.endswith(b"\n\n"):
+    # 恢复原文件无尾换行状态
+    out = out[:-1]
+
+open(dst, "wb").write(out)
+open(flag_path, "w", encoding="utf-8").write("1\n" if removed_any else "0\n")
+PY
+    if [ "$(cat "$removed_flag")" = "1" ]; then
+      if [ ! -s "$new_content" ] && [ "$wt_pre" = "false" ]; then
         stage_delete ".worktreeinclude"
       else
-        # 原文件本来就有内容时即使删空也保留文件；只变内容
-        stage_file ".worktreeinclude" "$new_content"
+        stage_file ".worktreeinclude" "$new_content" "$wt_orig_mode"
       fi
     else
       printf '  .worktreeinclude 没有本套件记录过的行，保留不动\n'
@@ -372,47 +483,185 @@ if [ "$REMOVE" -eq 1 ]; then
 else
   # 生成三份注入内容
   for rel in $MANAGED; do
+    strip_rp=0
     case "$rel" in
-      AGENTS.md) rule_src=("$BLOCK" "$RULE_CODEX") ;;
+      AGENTS.md) rule_src=("$BLOCK" "$RULE_CODEX"); strip_rp=1 ;;
       GEMINI.md) rule_src=("$RULE_GEMINI") ;;
       CLAUDE.md) rule_src=("$RULE_CLAUDE") ;;
     esac
+    target="$ROOT/$rel"
     block_tmp="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-block")"
-    wrap_rule "$block_tmp" "${rule_src[@]}" || fail2 "生成 $rel 内容失败"
+    wrap_rule "$block_tmp" "$strip_rp" "${rule_src[@]}" || fail2 "生成 $rel 内容失败"
     content="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-new")"
-    render_replace "$ROOT/$rel" "$block_tmp" "$content" || fail2 "$rel 标记替换失败（可能标记成对但嵌套/顺序异常），未改动任何文件"
+    sep_tmp="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-sep")"
+    render_replace "$target" "$block_tmp" "$content" "$sep_tmp" || fail2 "$rel 标记替换失败（可能标记成对但嵌套/顺序异常），未改动任何文件"
+    sep_val="$(cat "$sep_tmp")"
+
+    if [ "$sep_val" = "existing" ] && jq -e --arg k "$rel" '.files | has($k)' <<<"$PREV_STATE" >/dev/null 2>&1; then
+      NEW_FILE_PRE["$rel"]="$(jq -r --arg k "$rel" '.files[$k].preExisted | tostring' <<<"$PREV_STATE")"
+      NEW_FILE_ORIG_MODE["$rel"]="$(jq -r --arg k "$rel" '.files[$k].origMode // empty' <<<"$PREV_STATE")"
+      NEW_FILE_ORIG_NL["$rel"]="$(jq -r --arg k "$rel" 'if (.files[$k] | has("origTrailingNewline")) then (.files[$k].origTrailingNewline | tostring) else "true" end' <<<"$PREV_STATE")"
+      NEW_FILE_SEP["$rel"]="$(jq -r --arg k "$rel" '.files[$k].sep // "unknown"' <<<"$PREV_STATE")"
+    else
+      if [ -e "$target" ]; then
+        NEW_FILE_PRE["$rel"]="true"
+        NEW_FILE_ORIG_MODE["$rel"]="$(stat -c '%a' "$target" 2>/dev/null || echo 644)"
+        NEW_FILE_ORIG_NL["$rel"]="$(python3 - "$target" <<'PY'
+import sys
+b = open(sys.argv[1], "rb").read()
+print("true" if (len(b) == 0 or b.endswith(b"\n")) else "false")
+PY
+)"
+      else
+        NEW_FILE_PRE["$rel"]="false"
+        NEW_FILE_ORIG_MODE["$rel"]=""
+        NEW_FILE_ORIG_NL["$rel"]="true"
+      fi
+      NEW_FILE_SEP["$rel"]="$sep_val"
+    fi
     stage_file "$rel" "$content"
   done
 
-  # .worktreeinclude：只增不删用户行；记录每条是谁加的
-  old_wt=""
-  if [ -e "$WT_INCLUDE" ]; then
-    old_wt="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-wt-old")"
-    cp -- "$WT_INCLUDE" "$old_wt"
+  # .worktreeinclude：只增不删用户行；记录每条是谁加的以及原始尾字节与存在状态
+  if jq -e '(.worktreeinclude.ownedLines | length) > 0' <<<"$PREV_STATE" >/dev/null 2>&1; then
+    WT_PRE_EXISTED="$(jq -r 'if (.worktreeinclude | has("preExisted")) then (.worktreeinclude.preExisted | tostring) else "true" end' <<<"$PREV_STATE")"
+    WT_ORIG_MODE="$(jq -r '.worktreeinclude.origMode // empty' <<<"$PREV_STATE")"
+    WT_ORIG_NL="$(jq -r 'if (.worktreeinclude | has("origTrailingNewline")) then (.worktreeinclude.origTrailingNewline | tostring) else "true" end' <<<"$PREV_STATE")"
+    WT_ADDED_LEAD_NL="$(jq -r 'if (.worktreeinclude | has("addedLeadingNewline")) then (.worktreeinclude.addedLeadingNewline | tostring) else "false" end' <<<"$PREV_STATE")"
+    WT_OWNED_JSON="$(jq -c '.worktreeinclude.ownedLines // []' <<<"$PREV_STATE")"
   else
-    WT_CREATED=1
-    old_wt="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-wt-old")"
-    : >"$old_wt"
-  fi
-  new_wt="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-wt-new")"
-  cp -- "$old_wt" "$new_wt"
-  for rel in $MANAGED; do
-    if ! grep -qxF "$rel" "$new_wt" 2>/dev/null; then
-      if [ -s "$new_wt" ] && [ -n "$(tail -c 1 "$new_wt")" ]; then
-        printf '\n' >>"$new_wt"
-      fi
-      printf '%s\n' "$rel" >>"$new_wt"
-      ADDED_WT_LINES+=("$rel")
+    if [ -e "$WT_INCLUDE" ]; then
+      WT_PRE_EXISTED="true"
+      WT_ORIG_MODE="$(stat -c '%a' "$WT_INCLUDE" 2>/dev/null || echo 644)"
+      WT_ORIG_NL="$(python3 - "$WT_INCLUDE" <<'PY'
+import sys
+b = open(sys.argv[1], "rb").read()
+print("true" if (len(b) == 0 or b.endswith(b"\n")) else "false")
+PY
+)"
+    else
+      WT_PRE_EXISTED="false"
+      WT_ORIG_MODE=""
+      WT_ORIG_NL="true"
     fi
-  done
-  if [ "${#ADDED_WT_LINES[@]}" -gt 0 ] || [ "$WT_CREATED" -eq 1 ]; then
+    WT_ADDED_LEAD_NL="false"
+    WT_OWNED_JSON="[]"
+  fi
+
+  new_wt="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-wt-new")"
+  wt_meta="$(new_tmp "${TMPDIR:-/tmp}" "proj-init-wt-meta")"
+  python3 - "$WT_INCLUDE" "$new_wt" "$wt_meta" "$WT_OWNED_JSON" "$WT_ADDED_LEAD_NL" $MANAGED <<'PY'
+import json, os, sys
+
+wt_path, out_path, meta_path, prev_owned_json, prev_lead_nl = sys.argv[1:6]
+managed = sys.argv[6:]
+prev_owned = json.loads(prev_owned_json)
+lead_nl = (prev_lead_nl == "true")
+
+existed = os.path.exists(wt_path)
+raw = open(wt_path, "rb").read() if existed else b""
+existing_lines = [ln.rstrip(b"\r\n").decode("utf-8", errors="surrogateescape") for ln in raw.splitlines()]
+
+buf = raw
+added = []
+for rel in managed:
+    if rel not in existing_lines:
+        if len(buf) > 0 and not buf.endswith(b"\n"):
+            buf += b"\n"
+            lead_nl = True
+        buf += rel.encode("utf-8") + b"\n"
+        added.append(rel)
+        existing_lines.append(rel)
+
+owned = list(prev_owned)
+for rel in added:
+    if rel not in owned:
+        owned.append(rel)
+
+changed = (not existed) or (len(added) > 0)
+open(out_path, "wb").write(buf)
+open(meta_path, "w", encoding="utf-8").write(json.dumps({
+    "changed": changed,
+    "addedLeadingNewline": lead_nl,
+    "ownedLines": owned,
+}))
+PY
+  WT_ADDED_LEAD_NL="$(jq -r '.addedLeadingNewline' "$wt_meta")"
+  WT_OWNED_JSON="$(jq -c '.ownedLines' "$wt_meta")"
+  if [ "$(jq -r '.changed' "$wt_meta")" = "true" ]; then
     stage_file ".worktreeinclude" "$new_wt"
   fi
 fi
 
 # 预检通过后再打印/提交
+declare -A BACKUP
+declare -A COMMITTED_FLAG
+
+rollback() {
+  local rel target backup restore_fail=0
+  for rel in "${ORDER_OF_OPS[@]}"; do
+    target="$ROOT/$rel"
+    backup="${BACKUP[$rel]:-}"
+    if [ -n "$backup" ] && [ -e "$backup" ]; then
+      # 若原文件仍完好且与备份逐字节一致，直接清备份即可
+      if [ -f "$target" ] && cmp -s "$backup" "$target" 2>/dev/null; then
+        rm -f -- "$backup" 2>/dev/null || true
+      else
+        if mv -f -- "$backup" "$target" 2>/dev/null && [ -e "$target" ] && [ ! -e "$backup" ]; then
+          :
+        else
+          # 恢复失败：绝不删除备份！保留在仓库根目录并明示恢复位置
+          printf 'project-init: 回滚恢复 %s 失败，原件副本已保全在：%s\n' "$rel" "$backup" >&2
+          restore_fail=1
+        fi
+      fi
+    elif [ "${ACTION[$rel]:-}" = "write" ] && [ "${EXISTED[$rel]:-0}" = "0" ] && [ -n "${COMMITTED_FLAG[$rel]:-}" ]; then
+      rm -f -- "$target" 2>/dev/null || true
+    fi
+    if [ -n "${STAGED[$rel]:-}" ] && [ -e "${STAGED[$rel]}" ]; then
+      rm -f -- "${STAGED[$rel]}" 2>/dev/null || true
+    fi
+  done
+  return "$restore_fail"
+}
+
+write_state_after_commit() {
+  if [ "$REMOVE" -eq 1 ]; then
+    rm -f -- "$STATE_JSON" "$LEGACY_STATE_WT" 2>/dev/null || true
+    [ ! -e "$STATE_JSON" ] || return 1
+    return 0
+  fi
+  mkdir -p "$STATE_DIR" || return 1
+  local tmp
+  tmp="$(mktemp "$STATE_DIR/.state.XXXXXX")" || return 1
+  printf '%s\n' "$tmp" >>"$TMP_LIST"
+  local files_json='{}' rel
+  for rel in $MANAGED; do
+    files_json="$(jq -c --arg k "$rel" \
+      --argjson pre "${NEW_FILE_PRE[$rel]}" \
+      --arg mode "${NEW_FILE_ORIG_MODE[$rel]}" \
+      --argjson nl "${NEW_FILE_ORIG_NL[$rel]}" \
+      --arg sep "${NEW_FILE_SEP[$rel]}" \
+      '.[$k] = {preExisted:$pre, origMode:$mode, origTrailingNewline:$nl, sep:$sep}' <<<"$files_json")" || return 1
+  done
+  jq -nc --argjson files "$files_json" \
+    --argjson wt_pre "$WT_PRE_EXISTED" \
+    --arg wt_mode "$WT_ORIG_MODE" \
+    --argjson wt_nl "$WT_ORIG_NL" \
+    --argjson wt_lead "$WT_ADDED_LEAD_NL" \
+    --argjson wt_owned "$WT_OWNED_JSON" \
+    '{version:2, files:$files, worktreeinclude:{
+        preExisted:$wt_pre, origMode:$wt_mode, origTrailingNewline:$wt_nl,
+        addedLeadingNewline:$wt_lead, ownedLines:$wt_owned
+      }}' >"$tmp" || { rm -f "$tmp"; return 1; }
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv -f -- "$tmp" "$STATE_JSON" || return 1
+  rm -f -- "$LEGACY_STATE_WT" 2>/dev/null || true
+  return 0
+}
+
 preview_or_commit() {
-  local rel target
+  local rel target_path backup
   if [ "$DRY" -eq 1 ]; then
     for rel in "${ORDER_OF_OPS[@]}"; do
       if [ "${ACTION[$rel]}" = "delete" ]; then
@@ -433,16 +682,19 @@ preview_or_commit() {
     return 0
   fi
 
-  # 真实提交：先全部备份，再替换；任一步失败整体回滚。
-  declare -A BACKUP
-  local committed=() staged_path target_path backup
+  # 真实提交：先逐个做独立备份（不入临时清理表！），再用原子 rename 替换；任一步失败整体回滚。
   for rel in "${ORDER_OF_OPS[@]}"; do
     target_path="$ROOT/$rel"
     if [ -e "$target_path" ]; then
-      backup="$(new_tmp "$(dirname "$target_path")" "agent-kit-bak-${rel//\//_-}")"
-      if ! mv -f -- "$target_path" "$backup"; then
+      backup="$(mktemp "$(dirname "$target_path")/.agent-kit-recovery-${rel//\//_-}.XXXXXX")" || {
+        printf 'project-init: 创建 %s 的恢复备份失败，开始回滚\n' "$rel" >&2
+        rollback || true
+        fail2 "提交失败"
+      }
+      if ! cp -p -- "$target_path" "$backup"; then
+        rm -f -- "$backup" 2>/dev/null || true
         printf 'project-init: 备份 %s 失败，开始回滚\n' "$rel" >&2
-        rollback
+        rollback || true
         fail2 "提交失败"
       fi
       BACKUP["$rel"]="$backup"
@@ -450,27 +702,30 @@ preview_or_commit() {
     if [ "${ACTION[$rel]}" = "write" ]; then
       if ! mv -f -- "${STAGED[$rel]}" "$target_path"; then
         printf 'project-init: 替换 %s 失败，开始回滚\n' "$rel" >&2
-        # 当前文件可能已移走，回滚会还原
-        rollback
+        rollback || true
         fail2 "提交失败"
       fi
-      committed+=("$rel")
+      COMMITTED_FLAG["$rel"]=1
     else
-      committed+=("$rel")
+      if ! rm -f -- "$target_path"; then
+        printf 'project-init: 删除 %s 失败，开始回滚\n' "$rel" >&2
+        rollback || true
+        fail2 "提交失败"
+      fi
+      COMMITTED_FLAG["$rel"]=1
     fi
   done
 
-  # 状态文件（worktreeinclude 归属）
+  # 写状态文件；失败则回滚全部文件，恢复失败的文件保留备份副本
   if ! write_state_after_commit; then
     printf 'project-init: 写归属记录失败，开始回滚\n' >&2
-    rollback
+    rollback || true
     fail2 "写归属记录失败"
   fi
 
-  # 成功：清掉备份与暂存
-  for rel in "${!BACKUP[@]}"; do rm -f -- "${BACKUP[$rel]}"; done
-  for rel in "${ORDER_OF_OPS[@]}"; do
-    if [ "${ACTION[$rel]}" = "write" ] && [ -e "${STAGED[$rel]:-}" ]; then :; fi
+  # 全部确认提交后才清理恢复备份
+  for rel in "${!BACKUP[@]}"; do
+    rm -f -- "${BACKUP[$rel]}" 2>/dev/null || true
   done
 
   for rel in "${ORDER_OF_OPS[@]}"; do
@@ -487,53 +742,6 @@ preview_or_commit() {
   return 0
 }
 
-rollback() {
-  local rel target backup
-  for rel in "${!BACKUP[@]}"; do
-    target="$ROOT/$rel"
-    backup="${BACKUP[$rel]}"
-    if [ -n "$backup" ] && [ -e "$backup" ]; then
-      rm -f -- "$target" 2>/dev/null || true
-      mv -f -- "$backup" "$target" 2>/dev/null || true
-    fi
-  done
-  for rel in $MANAGED .worktreeinclude; do
-    if [ "${ACTION[$rel]:-}" = "write" ] && [ -z "${BACKUP[$rel]:-}" ] && [ "${EXISTED[$rel]:-0}" = "0" ]; then
-      rm -f -- "$ROOT/$rel" 2>/dev/null || true
-    fi
-    if [ -n "${STAGED[$rel]:-}" ] && [ -e "${STAGED[$rel]}" ]; then
-      rm -f -- "${STAGED[$rel]}" 2>/dev/null || true
-    fi
-  done
-}
-
-write_state_after_commit() {
-  local tmp line
-  if [ "$REMOVE" -eq 1 ]; then
-    if [ -f "$STATE_WT" ]; then
-      rm -f -- "$STATE_WT" || return 1
-    fi
-    return 0
-  fi
-  mkdir -p "$STATE_DIR" || return 1
-  tmp="$(mktemp "$STATE_DIR/.state.XXXXXX")" || return 1
-  printf '%s\n' "$tmp" >>"$TMP_LIST"
-  {
-    cat -- "$STATE_WT" 2>/dev/null || true
-    if [ "$WT_CREATED" -eq 1 ]; then printf 'created:worktreeinclude\n'; fi
-    local l
-    if [ "${#ADDED_WT_LINES[@]}" -gt 0 ]; then
-      for l in "${ADDED_WT_LINES[@]}"; do
-        if [ -n "$l" ]; then printf 'worktreeinclude:%s\n' "$l"; fi
-      done
-    fi
-    true
-  } | awk '!seen[$0]++' >"$tmp" || { rm -f "$tmp"; return 1; }
-  chmod 600 "$tmp" 2>/dev/null || true
-  mv -- "$tmp" "$STATE_WT" || return 1
-  return 0
-}
-
 printf 'project-init: %s\n' "$ROOT"
 preview_or_commit
 
@@ -543,7 +751,6 @@ if [ "$DRY" -eq 0 ] && [ "$REMOVE" -eq 0 ]; then
     printf '%s=%s ' "$rel" "$(grep -c 'agent-kit:start' "$ROOT/$rel" 2>/dev/null || echo 0)"
   done
   printf '\n'
-  # git status 实况
   untracked=""; tracked=""
   for rel in $MANAGED .worktreeinclude; do
     if git -C "$ROOT" ls-files --error-unmatch "$rel" >/dev/null 2>&1; then tracked="$tracked $rel"; else untracked="$untracked $rel"; fi

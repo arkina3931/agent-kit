@@ -29,14 +29,10 @@ FIELD=""
 case "${1:-}" in
   ""|-h|--help) usage ;;
   --list)
-    printf 'worker          Codex 后端/日常（AK_WORKER_*）\n'
-    printf 'hard            攻坚档（AK_HARD_*）\n'
-    printf 'frontend        AGY 前端实现（AK_FRONTEND_*）\n'
-    printf 'review          Codex 审查常规档（AK_REVIEW_MODEL / AK_REVIEW_EFFORT）\n'
-    printf 'review-critical Codex 审查深审档（AK_REVIEW_MODEL / AK_REVIEW_CRITICAL_EFFORT）\n'
-    printf 'gemini-plan     Gemini 方案/侦察/普查（AK_GEMINI_PLAN_*）\n'
-    printf 'gemini-copy     Gemini 文案（AK_GEMINI_COPY_*）\n'
-    printf 'gemini-risk     Gemini 风险（AK_GEMINI_RISK_*）\n'
+    while IFS= read -r s; do
+      [ -n "$s" ] || continue
+      printf '%-15s %s\n' "$s" "$(ak_slot_desc "$s")"
+    done < <(ak_slot_names)
     exit 0
     ;;
   *) SLOT="$1"; shift ;;

@@ -25,6 +25,9 @@ set -uo pipefail
 
 KIT="${AGENT_KIT:-$HOME/.agent-kit}"
 STATE_CODEX="$KIT/state/codex"
+AK_PROG="worktree-new"
+# shellcheck source=/dev/null
+. "$KIT/lib.sh"
 
 die() { printf 'worktree-new: %s\n' "$*" >&2; exit 1; }
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
@@ -50,10 +53,9 @@ done
 
 [ -n "$REPO" ] || REPO="$(pwd)"
 [ -d "$REPO" ] || die "目录不存在：$REPO"
-REPO="$(cd "$REPO" && pwd)"
+REPO="$(cd "$REPO" && pwd -P)"
 git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "$REPO 不是 git 仓库"
-ROOT="$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null)" || die "取不到仓库根目录：$REPO"
-ROOT="$(cd "$ROOT" && pwd -P)"
+ROOT="$(ak_worktree_root "$REPO")" || die "取不到仓库根目录：$REPO"
 WT_BASE="$(dirname "$ROOT")/$(basename "$ROOT").worktrees"
 
 if [ "$LIST" -eq 1 ]; then
@@ -74,26 +76,26 @@ if [ -n "$REMOVE" ]; then
   if [ -n "${ORCA_CLI_COMMAND:-}" ]; then
     die "你在 Orca 会话里，工作树删除交给 Orca 面板确认，不要从脚本删"
   fi
+  [ -L "$WT_BASE" ] && die "工作树目录是软链，拒绝删除：$WT_BASE"
+  [ -d "$WT_BASE" ] || die "工作树目录不存在：$WT_BASE"
   target="$WT_BASE/$REMOVE"
+  [ -L "$target" ] && die "$target 是软链别名，拒绝通过别名删除工作树"
   [ -d "$target" ] || die "工作树不存在：$target"
   target_real="$(cd "$target" && pwd -P)"
   base_real="$(cd "$WT_BASE" && pwd -P)"
-  case "$target_real" in
-    "$base_real"/*) ;;
-    *) die "$target_real 不在受管工作树目录 $base_real 下，拒绝删除" ;;
-  esac
+  [ "$target_real" = "$base_real/$REMOVE" ] || die "$target 解析为 $target_real，不是受管目录下的直接实体，拒绝删除"
   root_real="$(cd "$ROOT" && pwd -P)"
   [ "$target_real" = "$root_real" ] && die "$target_real 是主工作树，拒绝删除"
   case "$(pwd -P)/" in
     "$target_real"/*) die "当前目录在要删除的工作树里，先离开再删：$target_real" ;;
   esac
-  # 只删 git 登记过的关联工作树，不删任意目录。
-  git -C "$ROOT" worktree list --porcelain 2>/dev/null | grep -Fxq "worktree $target_real" \
-    || die "$target_real 不是 $ROOT 登记的工作树，拒绝删除"
+  wt_top="$(ak_worktree_root "$target_real" 2>/dev/null || true)"
+  [ "$wt_top" = "$target_real" ] || die "$target_real 不是独立的 Git 工作树根（解析为 ${wt_top:-空}），拒绝删除"
 
-  # 与 codex-worker 共用同一把工作树写锁：持锁期间不会有人开始新的写入。
-  hash="$(printf '%s' "$target_real" | sha1sum | cut -c1-12)"
-  mkdir -p "$STATE_CODEX/locks" 2>/dev/null || true
+  # 与 codex-worker 共用同一把物理工作树根写锁；持锁后再次核验归属、别名与未保全内容。
+  hash="$(ak_worktree_lock_key "$target_real")" || die "计算工作树锁标识失败：$target_real"
+  mkdir -p "$STATE_CODEX/locks" 2>/dev/null || die "建不了锁目录：$STATE_CODEX/locks"
+  chmod 700 "$STATE_CODEX/locks" 2>/dev/null || true
   lock_file="$STATE_CODEX/locks/$hash.lock"
   exec 9>>"$lock_file" || die "打不开写锁：$lock_file"
   if ! flock -n 9; then
@@ -103,10 +105,18 @@ if [ -n "$REMOVE" ]; then
     die "确认那个进程结束后再删；拒绝在写入进行中移除工作树"
   fi
 
+  # 锁内复验：防并发替换为软链或移出受管目录
+  [ ! -L "$WT_BASE" ] && [ ! -L "$target" ] && [ -d "$target" ] || die "锁内复验失败：$target 状态已变或成为软链，拒绝删除"
+  target_real_locked="$(cd "$target" && pwd -P)"
+  [ "$target_real_locked" = "$base_real/$REMOVE" ] || die "锁内复验失败：$target 解析变化，拒绝删除"
+  # 只删 git 登记过的关联工作树，不删任意目录。
+  git -C "$ROOT" worktree list --porcelain 2>/dev/null | grep -Fxq "worktree $target_real_locked" \
+    || die "$target_real_locked 不是 $ROOT 登记的工作树，拒绝删除"
+
   # 跟踪改动、未跟踪文件、以及被忽略的产物都列出来；有内容默认拒绝。
-  status_all="$(git -C "$target_real" status --porcelain --ignored 2>&1)" || die "读不了工作树状态：$target_real"
+  status_all="$(git -C "$target_real_locked" status --porcelain --ignored 2>&1)" || die "读不了工作树状态：$target_real_locked"
   if [ -n "$status_all" ]; then
-    printf 'worktree-new: %s 还有未保全的内容：\n' "$target_real" >&2
+    printf 'worktree-new: %s 还有未保全的内容：\n' "$target_real_locked" >&2
     printf '%s\n' "$status_all" | head -40 | sed 's/^/  /' >&2
     n_all="$(printf '%s\n' "$status_all" | wc -l | tr -d ' ')"
     [ "$n_all" -gt 40 ] && printf '  …还有 %s 条\n' "$((n_all - 40))" >&2
@@ -114,12 +124,12 @@ if [ -n "$REMOVE" ]; then
       die "默认不删有未提交/未跟踪/被忽略产物的工作树；确认都不需要后加 --force"
     fi
   fi
-  branch="$(git -C "$target_real" symbolic-ref --short -q HEAD 2>/dev/null || echo detached)"
+  branch="$(git -C "$target_real_locked" symbolic-ref --short -q HEAD 2>/dev/null || echo detached)"
   rm_args=(worktree remove)
   [ "$FORCE" -eq 1 ] && rm_args+=(--force)
-  git -C "$ROOT" "${rm_args[@]}" "$target_real" || die "git worktree remove 失败"
+  git -C "$ROOT" "${rm_args[@]}" "$target_real_locked" || die "git worktree remove 失败"
   rm -f "$STATE_CODEX/active-$hash.json" 2>/dev/null || true
-  printf '已删除工作树 %s\n' "$target_real"
+  printf '已删除工作树 %s\n' "$target_real_locked"
   if [ "$branch" != "detached" ]; then
     printf '分支 %s 仍保留；要删请自行确认已合并后执行：git -C %s branch -d %s\n' "$branch" "$ROOT" "$branch"
   fi
@@ -140,18 +150,44 @@ fi
 if [ -n "$BASE" ]; then
   git -C "$ROOT" rev-parse --verify "$BASE^{commit}" >/dev/null 2>&1 || die "--base 不存在：$BASE"
 fi
+[ -L "$WT_BASE" ] && die "工作树目录是软链，拒绝使用：$WT_BASE"
 target="$WT_BASE/$NAME"
+
+# 按目标路径预留建树锁，防止并发创建同一目标；失败时只清理本次创建的对象，不动已有目录或分支。
+mkdir -p "$STATE_CODEX/locks" 2>/dev/null || die "建不了锁目录：$STATE_CODEX/locks"
+chmod 700 "$STATE_CODEX/locks" 2>/dev/null || true
+create_key="$(printf '%s' "$target" | sha1sum | cut -c1-12)"
+exec 8>>"$STATE_CODEX/locks/create-$create_key.lock" || die "打不开建树锁"
+flock -n 8 || die "目标 $target 正在被另一进程创建，请稍后再试"
+
 if [ -e "$target" ] || [ -L "$target" ]; then
   die "已存在：$target（用 --list 看，或换个名字）"
 fi
-[ -L "$WT_BASE" ] && die "工作树目录是软链，拒绝使用：$WT_BASE"
-mkdir -p "$WT_BASE" || die "建不了工作树目录：$WT_BASE"
+if git -C "$ROOT" show-ref --verify --quiet "refs/heads/$NAME"; then
+  die "分支已存在：$NAME（拒绝覆盖或误删既有分支，请换个名字）"
+fi
+created_base=0
+if [ ! -d "$WT_BASE" ]; then
+  mkdir -p "$WT_BASE" || die "建不了工作树目录：$WT_BASE"
+  created_base=1
+fi
 
 # git 自己的 "Preparing worktree" 提示走 stderr，stdout 只留路径，方便 $(...) 直接吃。
+add_ok=0
 if [ -n "$BASE" ]; then
-  git -C "$ROOT" worktree add -b "$NAME" "$target" "$BASE" >&2 || { rm -rf -- "$target" 2>/dev/null || true; die "建工作树失败"; }
+  git -C "$ROOT" worktree add -b "$NAME" "$target" "$BASE" >&2 && add_ok=1
 else
-  git -C "$ROOT" worktree add -b "$NAME" "$target" >&2 || { rm -rf -- "$target" 2>/dev/null || true; die "建工作树失败"; }
+  git -C "$ROOT" worktree add -b "$NAME" "$target" >&2 && add_ok=1
+fi
+if [ "$add_ok" -ne 1 ]; then
+  # 只清理本次调用新产生的目录/分支，绝不触碰既有对象
+  if [ -d "$target" ]; then rm -rf -- "$target" 2>/dev/null || true; fi
+  git -C "$ROOT" worktree prune 2>/dev/null || true
+  if git -C "$ROOT" show-ref --verify --quiet "refs/heads/$NAME"; then
+    git -C "$ROOT" branch -D "$NAME" >/dev/null 2>&1 || true
+  fi
+  if [ "$created_base" -eq 1 ]; then rmdir "$WT_BASE" 2>/dev/null || true; fi
+  die "建工作树失败"
 fi
 
 # 未跟踪的规则文件不会随 git worktree add 带过来，这里手动补一份。

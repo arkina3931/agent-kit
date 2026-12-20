@@ -57,14 +57,14 @@ orca_json() { timeout 45 "$ORCA" "$@" --environment local --json 2>&1; }
 
 if [ "$ALL" -eq 1 ]; then
   raw="$(orca_json orchestration run-list --limit 40)" || die2 "run-list 调用失败"
-  if ! printf '%s' "$raw" | jq -e '.ok == true' >/dev/null 2>&1; then
-    die2 "读不到 Run 列表：$(ak_orca_error "$raw")"
+  if ! ak_orca_check_list_response "$raw" "runs"; then
+    die2 "读不到合法的 Run 列表（缺 result.runs 数组或接口失败）：$(ak_orca_error "$raw")"
   fi
   if [ "$JSON_OUT" -eq 1 ]; then
     printf '%s\n' "$raw" | jq '.result'
     exit 0
   fi
-  n="$(printf '%s' "$raw" | jq -r '(.result.runs // []) | length' 2>/dev/null)"
+  n="$(printf '%s' "$raw" | jq -r '.result.runs | length' 2>/dev/null)"
   if [ "${n:-0}" -eq 0 ]; then
     printf '本机没有 Run。派第一个 worker 时会自动建一个。\n'
     exit 0
@@ -95,6 +95,7 @@ else
   fi
   cache_run=""
   if repo_id="$(git -C "$(pwd)" rev-parse --absolute-git-dir 2>/dev/null)"; then
+    [ -d "$repo_id" ] && repo_id="$(cd "$repo_id" && pwd -P)"
     f="$RUN_DIR/$(printf '%s' "$repo_id" | sha1sum | cut -c1-12).current"
     [ -f "$f" ] && cache_run="$(cat "$f" 2>/dev/null || true)"
   fi
@@ -109,15 +110,15 @@ else
 fi
 [ -n "$RUN" ] || die3 "没有绑定的 Run。先在某个仓库里派一次活（orca-worker \"<任务>\"），或用 --run <id> / --all 指定。"
 
-# 任务、worker、决策门分开查；任一失败都返回 unknown，不假装空列表。
+# 任务、worker、决策门分开查；任一失败或缺列表数组都返回 unknown（exit 2），绝不假装空列表。
 tasks_raw="$(orca_json orchestration task-list --run "$RUN")" || die2 "task-list 调用失败"
-printf '%s' "$tasks_raw" | jq -e '.ok == true' >/dev/null 2>&1 || die2 "读不到 Task 列表：$(ak_orca_error "$tasks_raw")"
+ak_orca_check_list_response "$tasks_raw" "tasks" || die2 "读不到合法的 Task 列表（缺 result.tasks 数组或接口失败）：$(ak_orca_error "$tasks_raw")"
 
 workers_raw="$(orca_json orchestration worker-list --run "$RUN")" || die2 "worker-list 调用失败"
-printf '%s' "$workers_raw" | jq -e '.ok == true' >/dev/null 2>&1 || die2 "读不到 worker 列表：$(ak_orca_error "$workers_raw")"
+ak_orca_check_list_response "$workers_raw" "workers" || die2 "读不到合法的 worker 列表（缺 result.workers 数组或接口失败）：$(ak_orca_error "$workers_raw")"
 
 gates_raw="$(orca_json orchestration gate-list --run "$RUN")" || die2 "gate-list 调用失败"
-printf '%s' "$gates_raw" | jq -e '.ok == true' >/dev/null 2>&1 || die2 "读不到决策门列表：$(ak_orca_error "$gates_raw")"
+ak_orca_check_list_response "$gates_raw" "gates" || die2 "读不到合法的决策门列表（缺 result.gates 数组或接口失败）：$(ak_orca_error "$gates_raw")"
 
 mail_raw=""
 mail_ok=1
@@ -127,7 +128,7 @@ if [ "$MAIL" -eq 1 ]; then
   # Orca 一旦认为消息已处理，就不会再唤醒主控。监控视图只观察，不消费邮箱。
   mail_raw="$(orca_json orchestration check --peek --run "$RUN" \
     --types worker_done,escalation,decision_gate,question 2>/dev/null || true)"
-  if ! printf '%s' "$mail_raw" | jq -e '.ok == true' >/dev/null 2>&1; then
+  if ! ak_orca_check_list_response "$mail_raw" "messages"; then
     mail_ok=0
     mail_err="$(ak_orca_error "$mail_raw")"
   fi

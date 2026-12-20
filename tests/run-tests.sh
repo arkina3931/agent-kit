@@ -6,13 +6,16 @@ set -uo pipefail
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/agent-kit-tests.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+trap 'chmod -R u+w "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
-# 用仓库副本做被测 kit，避免测试日志写进仓库 state/
+# 用仓库副本做被测 kit，并用固定测试配置避免个人调模型档位导致无关失败（D11）
 WORKKIT="$TMP/kit"
 mkdir -p "$WORKKIT"
 cp -a "$SRC/." "$WORKKIT/"
 rm -rf "$WORKKIT/.git" "$WORKKIT/state" "$WORKKIT/orca.yaml"
+cp "$WORKKIT/models.env.example" "$WORKKIT/models.env"
+sed -i 's/^AK_REVIEW_EFFORT=.*/AK_REVIEW_EFFORT="medium"/' "$WORKKIT/models.env"
+sed -i 's/^AK_REVIEW_CRITICAL_EFFORT=.*/AK_REVIEW_CRITICAL_EFFORT="max"/' "$WORKKIT/models.env"
 chmod +x "$WORKKIT/bin/"* "$WORKKIT/install.sh" "$WORKKIT/tests/fake-orca" 2>/dev/null || true
 
 HOME_DIR="$TMP/home"
@@ -138,15 +141,24 @@ AK_WORKER_EFFORT="low"'; do
   if [ "$rc" -ne 0 ]; then ok "拒绝非法配置：$(printf '%s' "$badcase" | head -1)"; else bad "未拒绝非法配置：$badcase"; fi
 done
 assert_no_file /tmp/pwned "配置解析不执行命令替换"
-for vague in "看起来可以" "跑一下" "TODO"; do
+for vague in "看起来可以" "跑一下" "TODO" "abc123"; do
   if AGENT_KIT="$WORKKIT" bash -c '. "$AGENT_KIT/lib.sh"; ak_has_verdict "判定：$1"' _ "$vague"; then
-    bad "判定不该接受空话：$vague"
-  else ok "判定拒绝空话：$vague"; fi
+    bad "判定不该接受空话或孤立词：$vague"
+  else ok "判定拒绝空话/孤立词：$vague"; fi
 done
 if AGENT_KIT="$WORKKIT" bash -c '. "$AGENT_KIT/lib.sh"; ak_has_verdict "判定：pytest -q 全过，且 bench.py 的 p95 低于 20ms"'; then
   ok "判定接受可执行命令+阈值"
 else bad "判定误拒可执行命令"; fi
-if [ "$(AGENT_KIT="$WORKKIT" "$WORKKIT/bin/slot" hard --model)" = "gpt-6.2-astra" ]; then ok "slot hard --model"; else bad "slot hard --model"; fi
+if AGENT_KIT="$WORKKIT" bash -c '. "$AGENT_KIT/lib.sh"; ak_has_verdict "判定：wc -l 数量等于 2"'; then
+  ok "判定接受短命令 wc -l + 条件"
+else bad "判定误拒短命令 wc -l"; fi
+if AGENT_KIT="$WORKKIT" bash -c '. "$AGENT_KIT/lib.sh"; ak_has_verdict "判定：check:eval-recompute 通过"'; then
+  ok "判定接受可信检查编号 + 条件"
+else bad "判定误拒可信检查编号"; fi
+want_hard_model="$(AGENT_KIT_MODELS="$WORKKIT/models.env" AGENT_KIT="$WORKKIT" bash -c '. "$AGENT_KIT/lib.sh"; ak_load_models; printf "%s" "$AK_HARD_MODEL"')"
+if [ "$(AGENT_KIT="$WORKKIT" "$WORKKIT/bin/slot" hard --model)" = "$want_hard_model" ]; then ok "slot hard --model"; else bad "slot hard --model"; fi
+slot_list="$(AGENT_KIT="$WORKKIT" "$WORKKIT/bin/slot" --list)"
+assert_contains "$slot_list" "review-critical" "slot --list 来自 lib.sh"
 if AGENT_KIT="$WORKKIT" "$WORKKIT/bin/slot" nope >/dev/null 2>&1; then bad "未知槽位应失败"; else ok "未知槽位被拒绝"; fi
 
 # ===========================================================================
@@ -278,10 +290,9 @@ assert_rc "$rc" 6 "非交互终端 --round 被拒"
 rc=0; "$WORKKIT/bin/codex-review" --no-escalate --json >/dev/null 2>&1 || rc=$?
 assert_rc "$rc" 6 "非交互终端 --no-escalate 被拒"
 
-# 正确修复：第二轮 previous fixed + 空 findings 通过
+# 正确修复（正例实际修改候选文件）与反例（候选未变：空证据、错误位置、硬标 fixed、合法误报反证）
 F="$(new_repo)"; cd "$F"; printf 'f=1\n' >>a.py
 rm -rf "$TMP/fcseq"; mkdir -p "$TMP/fcseq"
-cp "$TMP/r1.json" /dev/null 2>/dev/null || true
 cat >"$TMP/fcseq/1.payload" <<'EOF'
 {"verdict":"block","round":1,"scope":"x","blockers":1,"nits":0,"findings":[{"severity":"BLOCKER","title":"bad","where":"a.py:1","trigger":"t","impact":"i","fix":"f","runnable":false}],"previous":[]}
 EOF
@@ -290,9 +301,137 @@ cat >"$TMP/fcseq/2.payload" <<'EOF'
 EOF
 rm -f "$FAKE_CODEX_COUNT"
 FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1 || true
+# 正例：真正修改候选文件后再复审
+printf 'guard = True\n' >>a.py
 out="$(FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --json 2>/dev/null)"; rc=$?
-assert_rc "$rc" 0 "复审证明修复后通过"
+assert_rc "$rc" 0 "复审修改候选并给出有效位置证据后通过"
 if printf '%s' "$out" | jq -e '.verdict=="pass" and .round==2 and (.["previous"][0].status=="fixed")' >/dev/null; then ok "复审输出记录 previous"; else bad "复审输出异常：$out"; fi
+
+# 反例 1：候选未变且硬标 fixed -> 拒绝通过（exit 5）
+FU="$(new_repo)"; cd "$FU"; printf 'f=1\n' >>a.py
+rm -f "$FAKE_CODEX_COUNT"
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1 || true
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --json >"$TMP/fu2.json" 2>/dev/null; rc=$?
+assert_rc "$rc" 5 "候选未变声称 fixed 被拦截"
+assert_contains "$(cat "$TMP/fu2.json")" "候选未变" "候选未变拦截给出明确原因"
+
+# 反例 2：修改候选但证据引用不存在文件/越界行号 -> 拦截
+FB="$(new_repo)"; cd "$FB"; printf 'f=1\n' >>a.py
+rm -rf "$TMP/fcseq_badloc"; mkdir -p "$TMP/fcseq_badloc"
+cp "$TMP/fcseq/1.payload" "$TMP/fcseq_badloc/1.payload"
+cat >"$TMP/fcseq_badloc/2.payload" <<'EOF'
+{"verdict":"pass","round":2,"scope":"x","blockers":0,"nits":0,"findings":[],"previous":[{"ref":"P1","status":"fixed","evidence":"missing.py:99 fixed"}]}
+EOF
+rm -f "$FAKE_CODEX_COUNT"
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_badloc" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1 || true
+printf 'fixed = True\n' >>a.py
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_badloc" "$WORKKIT/bin/codex-review" --json >"$TMP/fb2.json" 2>/dev/null; rc=$?
+assert_rc "$rc" 5 "修复证据引用不存在位置被拦截"
+
+# 反例 3：候选未变但提供可核验的误报反证（false_positive）-> 允许关闭并记录
+FP="$(new_repo)"; cd "$FP"; printf 'f=1\n' >>a.py
+rm -rf "$TMP/fcseq_fp"; mkdir -p "$TMP/fcseq_fp"
+cp "$TMP/fcseq/1.payload" "$TMP/fcseq_fp/1.payload"
+cat >"$TMP/fcseq_fp/2.payload" <<'EOF'
+{"verdict":"pass","round":2,"scope":"x","blockers":0,"nits":0,"findings":[],"previous":[{"ref":"P1","status":"false_positive","evidence":"a.py:1 caller validates input before call; pytest -q passed"}]}
+EOF
+rm -f "$FAKE_CODEX_COUNT"
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_fp" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1 || true
+out="$(FAKE_CODEX_SEQ_DIR="$TMP/fcseq_fp" "$WORKKIT/bin/codex-review" --json 2>/dev/null)"; rc=$?
+assert_rc "$rc" 0 "候选未变但提供可核验误报反证允许关闭"
+if printf '%s' "$out" | jq -e '.verdict=="pass" and .previous[0].status=="false_positive"' >/dev/null 2>&1; then ok "误报反证保留在 previous 中"; else bad "误报输出异常：$out"; fi
+
+# 合并提交（无冲突合并）不当作空集；二进制文件单列摘要；.env 凭据脱敏不进补丁
+MG="$(new_repo)"; cd "$MG"
+main_br="$(git rev-parse --abbrev-ref HEAD)"
+git checkout -qb feat-merge
+printf 'feat=1\n' >feat.py
+git add feat.py && git commit -qm "add feat"
+git checkout -q "$main_br"
+printf 'main=2\n' >main_only.py
+git add main_only.py && git commit -qm "add main_only"
+git merge --no-ff -qm "merge feat" feat-merge
+rm -f "$FAKE_CODEX_COUNT"
+out="$("$WORKKIT/bin/codex-review" --commit HEAD --json 2>"$TMP/mg.err")"; rc=$?
+assert_rc "$rc" 0 "无冲突合并提交可按第一父提交审查"
+mg_log="$(jq -r '.[].log_dir' "$MG/.git/agent-kit/review-state.json")"
+assert_contains "$(cat "$mg_log/files.txt")" "feat.py" "合并提交纳入合入文件"
+
+# 二进制文件 + .env 凭据脱敏（使用无害假标记）
+SB="$(new_repo)"; cd "$SB"
+printf 'DUMMY_TOKEN=fixture-secret-marker-999\n' >.env
+python3 -c 'open("blob.bin","wb").write(b"\x00\x01\x02\x03binarydata")'
+rm -f "$FAKE_CODEX_COUNT"
+out="$("$WORKKIT/bin/codex-review" --json 2>"$TMP/sb.err")"; rc=$?
+assert_rc "$rc" 0 "含 .env 与二进制文件的改动可审查"
+sb_log="$(jq -r '.[].log_dir' "$SB/.git/agent-kit/review-state.json")"
+assert_contains "$(cat "$sb_log/files.txt")" ".env" ".env 保留在审查文件清单中"
+assert_not_contains "$(cat "$sb_log/diff.patch")" "fixture-secret-marker-999" ".env 凭据内容已从补丁脱敏"
+assert_contains "$(cat "$sb_log/diff.patch")" "REDACTED SECRET FILE" "补丁记录脱敏占位"
+if jq -e '.[].escalated==true' "$SB/.git/agent-kit/review-state.json" >/dev/null 2>&1; then ok ".env 触发敏感升档"; else bad ".env 未触发升档"; fi
+if jq -e 'length==1 and .[0].path=="blob.bin" and (.[0].sha256|length)==64' "$sb_log/binary-files.json" >/dev/null 2>&1; then
+  ok "二进制文件单列摘要与 sha256"
+else bad "二进制摘要异常：$(cat "$sb_log/binary-files.json" 2>/dev/null)"; fi
+
+# T02-T07 回归并入主测试集：子目录范围一致、缺 previous 拒绝、空白证据拒绝、两周期归档、并发互斥、调用失败保留阻断
+SD="$(new_repo)"; mkdir -p "$SD/src" "$SD/auth"; printf 'x=2\n' >"$SD/a.py"; printf 'flag=1\n' >"$SD/auth/new.py"
+rm -f "$FAKE_CODEX_COUNT"
+out="$(cd "$SD/src" && "$WORKKIT/bin/codex-review" --json 2>"$TMP/sd.err")"; rc=$?
+assert_rc "$rc" 0 "子目录启动审查成功"
+sd_log="$(jq -r '.[].log_dir' "$SD/.git/agent-kit/review-state.json")"
+assert_contains "$(cat "$sd_log/files.txt")" "auth/new.py" "子目录启动仍纳入仓库根相对路径与未跟踪敏感文件"
+if jq -e '.[].escalated==true' "$SD/.git/agent-kit/review-state.json" >/dev/null 2>&1; then ok "子目录启动同样触发敏感路径升档"; else bad "子目录启动未升档"; fi
+
+MP="$(new_repo)"; cd "$MP"; printf 'x=2\n' >a.py
+FAKE_CODEX_JSON='{"verdict":"pass","round":1,"scope":"x","blockers":0,"nits":0,"findings":[]}' "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; rc=$?
+assert_rc "$rc" 2 "缺少必填 previous 字段按 Schema 拒绝"
+
+BL="$(new_repo)"; cd "$BL"; printf 'x=2\n' >a.py
+rm -rf "$TMP/fcseq_bl"; mkdir -p "$TMP/fcseq_bl"
+cp "$TMP/fcseq/1.payload" "$TMP/fcseq_bl/1.payload"
+cat >"$TMP/fcseq_bl/2.payload" <<'EOF'
+{"verdict":"pass","round":2,"scope":"x","blockers":0,"nits":0,"findings":[],"previous":[{"ref":"P1","status":"fixed","evidence":"   "}]}
+EOF
+rm -f "$FAKE_CODEX_COUNT"
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_bl" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1 || true
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_bl" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; rc=$?
+assert_rc "$rc" 2 "空白修复证据拒绝且不覆盖旧阻断"
+
+CY="$(new_repo)"; cd "$CY"; printf 'x=2\n' >a.py
+rm -rf "$TMP/fcseq_cy"; mkdir -p "$TMP/fcseq_cy"
+cp "$TMP/fcseq/1.payload" "$TMP/fcseq_cy/1.payload"
+cat >"$TMP/fcseq_cy/2.payload" <<'EOF'
+{"verdict":"pass","round":2,"scope":"x","blockers":0,"nits":0,"findings":[],"previous":[{"ref":"P1","status":"fixed","evidence":"a.py:1 guard"}]}
+EOF
+cp "$TMP/fcseq/1.payload" "$TMP/fcseq_cy/3.payload"
+cp "$TMP/fcseq/1.payload" "$TMP/fcseq_cy/4.payload"
+rm -f "$FAKE_CODEX_COUNT"
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; r1=$?
+printf 'x=3\n' >a.py
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; r2=$?
+printf 'x=4\n' >a.py
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; r3=$?
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; r4=$?
+assert_eq "$r1,$r2,$r3,$r4" "4,0,4,5" "两周期独立计数且退出序为 4,0,4,5"
+assert_eq "$(jq -r '.[].verdict' "$CY/.git/agent-kit/review-state.json")" "block" "周期二阻断不被周期一 pass 覆盖"
+assert_eq "$(jq -r '.[].archive | length' "$CY/.git/agent-kit/review-state.json")" "1" "周期一已只读归档"
+
+CC="$(new_repo)"; cd "$CC"; printf 'x=2\n' >a.py
+FAKE_CODEX_SLEEP=1.2 FAKE_CODEX_JSON="$(cat "$TMP/fcseq/1.payload")" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1 &
+cc_p1=$!
+sleep 0.25
+"$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; cc_r2=$?
+wait "$cc_p1"; cc_r1=$?
+assert_rc "$cc_r1" 4 "并发首轮正常返回阻断 4"
+assert_rc "$cc_r2" 2 "同范围并发次轮被互斥拦截"
+assert_eq "$(jq -r '.[].verdict' "$CC/.git/agent-kit/review-state.json")" "block" "并发次轮未篡改顶层判定"
+
+EF="$(new_repo)"; cd "$EF"; printf 'x=2\n' >a.py
+FAKE_CODEX_JSON="$(cat "$TMP/fcseq/1.payload")" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; ef1=$?
+FAKE_CODEX_RC=3 "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; ef2=$?
+ef3_out="$("$WORKKIT/bin/codex-review" --json 2>/dev/null)"; ef3=$?
+assert_eq "$ef1,$ef2,$ef3" "4,2,5" "调用失败另记尝试且不抹掉旧阻断"
+if printf '%s' "$ef3_out" | jq -e '.blockers >= 1' >/dev/null 2>&1; then ok "调用失败后复试仍保留未关闭阻断数"; else bad "旧阻断丢失：$ef3_out"; fi
 
 # ===========================================================================
 section "codex-worker 沙箱参数、进程失败与写锁"
@@ -351,6 +490,37 @@ FAKE_CODEX_SID="sid-after" "$WORKKIT/bin/codex-worker" "$W" "目标：z
 判定：pytest -q 全过" >/dev/null 2>&1 || rc=$?
 assert_rc "$rc" 0 "写者退出后锁自动释放"
 
+# T12：子目录写者持物理工作树根锁时，同子目录与根目录再次启动均拒绝
+mkdir -p "$W/sub"
+out="$(FAKE_CODEX_SLEEP=1 FAKE_CODEX_SID="sid-sub" "$WORKKIT/bin/codex-worker" --bg "$W/sub" "目标：sub
+判定：pytest -q 全过" 2>/dev/null)"; rc=$?
+assert_rc "$rc" 0 "子目录后台写者启动成功"
+sub_run_id="$(printf '%s' "$out" | sed -n 's/.*run=\([^ ]*\).*/\1/p' | head -1)"
+rc=0; "$WORKKIT/bin/codex-worker" "$W/sub" "目标：y
+判定：pytest -q 全过" >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 4 "子目录写者存活时同子目录再写被拒"
+rc=0; "$WORKKIT/bin/codex-worker" "$W" "目标：y
+判定：pytest -q 全过" >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 4 "子目录写者存活时根目录再写同样被拒"
+for i in $(seq 1 30); do [ -f "$WORKKIT/state/codex/done-$sub_run_id.json" ] && break; sleep 0.1; done
+
+# C02/C04：残缺会话元数据拒绝恢复；--schema 真正校验 Schema；--status 核对已死孤儿进程
+mkdir -p "$WORKKIT/state/codex/sessions"
+printf '{"tree":"%s"}\n' "$W" >"$WORKKIT/state/codex/sessions/sid-incomplete.json"
+rc=0; "$WORKKIT/bin/codex-worker" --resume sid-incomplete "$W" "继续" >/dev/null 2>"$TMP/cw-inc.err" || rc=$?
+assert_eq "$rc" 1 "残缺授权元数据拒绝自动恢复"
+cat >"$TMP/bool.schema.json" <<'EOF'
+{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}
+EOF
+rc=0; FAKE_CODEX_PLAIN='{}' "$WORKKIT/bin/codex-worker" --readonly --schema "$TMP/bool.schema.json" "$W" "检查" >/dev/null 2>"$TMP/cw-sch.err" || rc=$?
+assert_rc "$rc" 2 "--schema 拒绝不满足必填布尔字段的空对象"
+rc=0; FAKE_CODEX_PLAIN='{"ok":true}' "$WORKKIT/bin/codex-worker" --readonly --schema "$TMP/bool.schema.json" "$W" "检查" >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 0 "--schema 接受合规 JSON"
+jq -nc --arg host "$(hostname 2>/dev/null || printf host)" '{runId:"dead-run",pid:999999,host:$host}' >"$WORKKIT/state/codex/meta-dead-run.json"
+out="$("$WORKKIT/bin/codex-worker" --status dead-run 2>/dev/null)"; rc=$?
+assert_rc "$rc" 2 "已退出无 done 标记的 run 返回非零"
+assert_contains "$out" '"state":"orphaned"' "--status 识别孤儿已退出进程"
+
 # ===========================================================================
 section "agy-ask 最小沙箱与进程判定"
 cat >"$HOME_DIR/.gemini/antigravity-cli/antigravity-oauth-token" <<'EOF'
@@ -402,6 +572,35 @@ assert_file "$WORKKIT/state/agy/done-$run_id.json" "agy-ask 后台写 done 标�
 rc=0; "$WORKKIT/bin/agy-ask" --status "$run_id" >/dev/null 2>&1 || rc=$?
 assert_rc "$rc" 0 "agy-ask --status 查询成功"
 
+# C01/C04/D08：按项目隔离历史、屏蔽 .env、--include 最小挂载、孤儿状态检测、不混入模式 B 规则
+printf 'TOP_SECRET=dummy-env-val\n' >"$A/.env"
+mkdir -p "$A/allowed" "$A/other"
+printf 'yes\n' >"$A/allowed/ok.txt"
+printf 'no\n' >"$A/other/hide.txt"
+write_fake_agy 'env_len="$(wc -c < "$PWD/.env" 2>/dev/null | tr -d " ")"
+other_vis=no; [ -e "$PWD/other/hide.txt" ] && other_vis=yes
+allow_vis=no; [ -e "$PWD/allowed/ok.txt" ] && allow_vis=yes
+prompt_arg="$1"
+prompt_file="${prompt_arg#--print=@}"
+has_mode_b=no; grep -q "模式 B" "$prompt_file" 2>/dev/null && has_mode_b=yes
+echo "{\"response\":\"env_len=$env_len other=$other_vis allow=$allow_vis modeb=$has_mode_b\",\"conversation_id\":\"c5\",\"status\":\"SUCCESS\"}"'
+out="$("$WORKKIT/bin/agy-ask" --raw "$A" "侦察" 2>/dev/null)"; rc=$?
+assert_rc "$rc" 0 "agy-ask 自动屏蔽 .env 且不混入模式 B"
+assert_contains "$out" "env_len=0" "沙箱内 .env 内容被屏蔽"
+assert_contains "$out" "modeb=no" "未初始化目录只补模式 A 顾问规则"
+out="$("$WORKKIT/bin/agy-ask" --raw --include allowed "$A" "只看获准目录" 2>/dev/null)"; rc=$?
+assert_rc "$rc" 0 "agy-ask --include 成功"
+assert_contains "$out" "allow=yes" "--include 获准子路径可读"
+assert_contains "$out" "other=no" "--include 未授权同级目录不可见"
+A2="$(new_repo)"
+"$WORKKIT/bin/agy-ask" --raw "$A2" "项目二" >/dev/null 2>&1
+proj_stores="$(find "$WORKKIT/state/agy/projects" -maxdepth 1 -mindepth 1 -type d | wc -l | tr -d ' ')"
+if [ "$proj_stores" -ge 2 ]; then ok "agy-ask 按项目物理根隔离会话存储"; else bad "agy-ask 未隔离项目历史（$proj_stores）"; fi
+jq -nc --arg host "$(hostname 2>/dev/null || printf host)" '{runId:"agy-dead",pid:999999,host:$host}' >"$WORKKIT/state/agy/meta-agy-dead.json"
+out="$("$WORKKIT/bin/agy-ask" --status agy-dead 2>/dev/null)"; rc=$?
+assert_rc "$rc" 2 "agy-ask --status 识别已退出孤儿进程"
+assert_contains "$out" '"state":"orphaned"' "agy-ask --status 输出 orphaned"
+
 # ===========================================================================
 section "project-init 校验、事务与归属"
 write_fake_codex
@@ -415,6 +614,7 @@ assert_eq "$(cat CLAUDE.md)" "$(printf 'my rule\nno newline')" "dry-run 不改�
 "$WORKKIT/bin/project-init" . >"$TMP/pi-add.out" 2>&1; rc=$?
 assert_rc "$rc" 0 "project-init 写入成功"
 assert_file "$P/AGENTS.md" "生成 AGENTS.md"
+assert_not_contains "$(cat "$P/AGENTS.md")" "三类灰区" "AGENTS.md 剥离审查分级块（D06）"
 assert_file "$P/GEMINI.md" "生成 GEMINI.md"
 assert_eq "$(grep -c 'agent-kit:start' CLAUDE.md)" "1" "CLAUDE.md 有一个标记块"
 assert_eq "$(stat -c '%a' CLAUDE.md)" "600" "现有规则权限收紧到 600"
@@ -427,18 +627,25 @@ assert_eq "$(grep -c 'agent-kit:start' CLAUDE.md)" "1" "重跑不叠加标记块
 assert_rc "$rc" 0 "project-init --remove 成功"
 assert_no_file "$P/AGENTS.md" "卸载删除注入文件"
 assert_not_contains "$(cat CLAUDE.md)" "agent-kit:start" "卸载清掉标记块"
-assert_contains "$(cat CLAUDE.md)" "my rule" "卸载保留手写内容"
+# C09：无尾换行原文件安装再卸载后逐字节还原（不多出换行！）
+if python3 -c 'import sys; assert open(sys.argv[1],"rb").read() == b"my rule\nno newline"' "$P/CLAUDE.md"; then
+  ok "无尾换行原文件安装再卸载逐字节还原"
+else bad "无尾换行原文件卸载后字节变化"; fi
 assert_no_file "$P/.worktreeinclude" "卸载删除本脚本创建的 .worktreeinclude"
 
-# 已有 .worktreeinclude 保留用户行
+# C09：预存空文件卸载后不消失；用户后来新增的重复 .worktreeinclude 行保留
 Q="$(new_repo)"; cd "$Q"
+: >CLAUDE.md
 printf 'custom.txt\n' >.worktreeinclude; chmod 644 .worktreeinclude
 "$WORKKIT/bin/project-init" . >/dev/null 2>&1
 assert_eq "$(head -1 .worktreeinclude)" "custom.txt" "已有 .worktreeinclude 首行保留"
 assert_eq "$(wc -l <.worktreeinclude | tr -d ' ')" "4" "追加三行规则文件"
 assert_eq "$(stat -c '%a' .worktreeinclude)" "644" ".worktreeinclude 权限保持不变"
+printf 'AGENTS.md\n' >>.worktreeinclude
 "$WORKKIT/bin/project-init" --remove . >/dev/null 2>&1
-assert_eq "$(cat .worktreeinclude)" "custom.txt" "卸载只删本脚本记录的行"
+assert_file "$Q/CLAUDE.md" "预存空文件卸载后保留不删除"
+assert_eq "$(wc -c <"$Q/CLAUDE.md" | tr -d ' ')" "0" "预存空文件恢复为空字节"
+assert_eq "$(grep -cxF 'AGENTS.md' "$Q/.worktreeinclude")" "1" "用户后来新增的重复 .worktreeinclude 行被保留"
 assert_file "$Q/.worktreeinclude" "原已存在的 .worktreeinclude 不整份删除"
 
 # 坏标记 / 软链拒绝且不写其它文件
@@ -454,6 +661,26 @@ ln -s "$TMP/target.md" CLAUDE.md
 rc=0; "$WORKKIT/bin/project-init" . >/dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] && ok "软链目标拒绝" || bad "软链目标未拒绝"
 assert_no_file "$TMP/target.md" "软链目标未被写入"
+
+# T08：写入目标失败与回滚同时受阻时，仓库根目录仍保留逐字节原件副本
+PIF="$(new_repo)"; cd "$PIF"
+printf 'keep-me-exact' >"$PIF/CLAUDE.md"
+cat >"$BIN/mv" <<'EOF'
+#!/usr/bin/env bash
+if [ "${!#}" = "${FAIL_MV_DEST:-}" ]; then exit 71; fi
+exec /usr/bin/mv "$@"
+EOF
+chmod +x "$BIN/mv"
+rc=0; FAIL_MV_DEST="$PIF/CLAUDE.md" "$WORKKIT/bin/project-init" "$PIF" >/dev/null 2>"$TMP/pif.err" || rc=$?
+rm -f "$BIN/mv"
+assert_rc "$rc" 2 "project-init 替换目标失败返回 2"
+if python3 - "$PIF" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+found = [f.name for f in p.iterdir() if f.is_file() and f.read_bytes() == b"keep-me-exact"]
+sys.exit(0 if found else 1)
+PY
+then ok "写失败后仓库根目录保留逐字节原件副本"; else bad "写失败后原件丢失"; fi
 
 # ===========================================================================
 section "worktree-new 归属与删除保护"
@@ -487,6 +714,17 @@ sleep 0.2
 rc=0; env -u ORCA_CLI_COMMAND "$WORKKIT/bin/worktree-new" "$W" --remove feat-c --force >/dev/null 2>"$TMP/wt3.err" || rc=$?
 assert_rc "$rc" 1 "活跃写锁阻止删除工作树"
 wait "$lock_bg" 2>/dev/null || true
+
+# C07：拒绝通过同级软链别名删除登记工作树；分支已存在时建树失败不动原分支
+ln -s "$WT_REAL" "$(dirname "$WT_REAL")/alias-c"
+rc=0; env -u ORCA_CLI_COMMAND "$WORKKIT/bin/worktree-new" "$W" --remove alias-c --force >/dev/null 2>"$TMP/wt-alias.err" || rc=$?
+assert_rc "$rc" 1 "拒绝通过软链别名删除工作树"
+assert_file "$WT_REAL/a.py" "别名拒绝后原工作树完好"
+rm -f "$(dirname "$WT_REAL")/alias-c"
+git -C "$W" branch pre-existing-br >/dev/null 2>&1
+rc=0; env -u ORCA_CLI_COMMAND "$WORKKIT/bin/worktree-new" "$W" pre-existing-br >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 1 "同名既有分支拒绝建树"
+if git -C "$W" show-ref --verify --quiet refs/heads/pre-existing-br; then ok "建树失败不误删既有分支"; else bad "既有分支被删"; fi
 
 # ===========================================================================
 section "ccf-init 校验、归属与原子替换"
@@ -565,6 +803,49 @@ rc=0; "$WORKKIT/bin/ccf-init" owner/repo --list >/dev/null 2>&1 || rc=$?
 assert_rc "$rc" 0 "--list 只列出不安装"
 assert_no_file "$C2/.agents" "--list 不建目标目录"
 
+# C05/C06：祖先软链越出仓外（.agents -> outside）被全部动作拦截，仓外哨兵完好
+OUTSIDE_DIR="$TMP/outside-sentinel"
+mkdir -p "$OUTSIDE_DIR/skills/keep"
+printf 'sentinel\n' >"$OUTSIDE_DIR/skills/keep/file.txt"
+C3="$(new_repo)"; cd "$C3"
+ln -s "$OUTSIDE_DIR" "$C3/.agents"
+rc=0; "$WORKKIT/bin/ccf-init" --dry-run owner/repo#foo >/dev/null 2>"$TMP/ccf-sym1.err" || rc=$?
+assert_rc "$rc" 3 "祖先软链在 dry-run 被拦截"
+rc=0; "$WORKKIT/bin/ccf-init" owner/repo#foo >/dev/null 2>"$TMP/ccf-sym2.err" || rc=$?
+assert_rc "$rc" 3 "祖先软链在安装时被拦截"
+assert_no_file "$OUTSIDE_DIR/skills/foo" "仓外目录未被写入 Skill"
+assert_eq "$(cat "$OUTSIDE_DIR/skills/keep/file.txt")" "sentinel" "仓外哨兵完好"
+printf '{"version":1,"targets":{".agents/skills":{"keep":{"source":"x","manifest":[]}}}}\n' >"$C3/.ccf-init.state.json"
+rc=0; "$WORKKIT/bin/ccf-init" --remove >/dev/null 2>"$TMP/ccf-sym3.err" || rc=$?
+assert_rc "$rc" 3 "祖先软链在卸载时被拦截"
+assert_eq "$(cat "$OUTSIDE_DIR/skills/keep/file.txt")" "sentinel" "卸载拦截后仓外哨兵完好"
+
+# C06：源树存在 ../guide.md，安装后越出 Skill 目录 -> 独立暂存校验拦截（dry-run 与安装均拦截）
+printf 'parent guide\n' >"$FIX/skills/guide.md"
+mkdir -p "$FIX/skills/escape-ref"
+cat >"$FIX/skills/escape-ref/SKILL.md" <<'EOF'
+---
+name: escape-ref
+description: escapes skill dir
+---
+See [guide](../guide.md).
+EOF
+git -C "$FIX" add .; git -C "$FIX" commit -qm "add escape-ref"
+C4="$(new_repo)"; cd "$C4"
+rc=0; "$WORKKIT/bin/ccf-init" --dry-run --from-dir "$FIX" local/fix#escape-ref >/dev/null 2>"$TMP/ccf-esc1.err" || rc=$?
+assert_rc "$rc" 3 "越出 Skill 目录的 ../guide.md 在离线 dry-run 被拦截"
+rc=0; "$WORKKIT/bin/ccf-init" --from-dir "$FIX" local/fix#escape-ref >/dev/null 2>"$TMP/ccf-esc2.err" || rc=$?
+assert_rc "$rc" 3 "越出 Skill 目录的 ../guide.md 在安装时被拦截"
+assert_no_file "$C4/.agents/skills/escape-ref" "越界引用 Skill 未落盘"
+
+# C05：离线安装 + 同名跨来源确认
+rc=0; "$WORKKIT/bin/ccf-init" --from-dir "$FIX" ownerA/repo#foo >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 0 "离线 --from-dir 安装成功"
+rc=0; "$WORKKIT/bin/ccf-init" --from-dir "$FIX" ownerB/repo#foo >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 3 "同名跨来源默认拒绝覆盖"
+rc=0; "$WORKKIT/bin/ccf-init" --from-dir "$FIX" --allow-source-change ownerB/repo#foo >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 0 "显式 --allow-source-change 允许跨来源更新"
+
 # ===========================================================================
 section "install.sh 纯预览与 PATH 选择"
 IK="$TMP/instkit"; mkdir -p "$IK"
@@ -600,18 +881,32 @@ rm -f "$HOME_DIR/.claude/skills/grill-local"; mkdir -p "$HOME_DIR/.claude/skills
 rc=0; AGENT_KIT="$IK" PATH="$BIN:/usr/bin:/bin" bash "$IK/install.sh" >/dev/null 2>"$TMP/inst-conf.err" || rc=$?
 assert_rc "$rc" 1 "手写 Skill 冲突返回非零"
 assert_eq "$(cat "$HOME_DIR/.claude/skills/grill-local/SKILL.md")" "hand" "手写 Skill 未被覆盖"
+# C08：~/.bashrc 不可写时 --with-path 返回非零
+rm -rf "$HOME_DIR/.claude/skills/grill-local"
+: >"$HOME_DIR/.bashrc"; chmod 444 "$HOME_DIR/.bashrc"
+rc=0; AGENT_KIT="$IK" PATH="$BIN:/usr/bin:/bin" bash "$IK/install.sh" --with-path >/dev/null 2>"$TMP/inst-ro.err" || rc=$?
+assert_rc "$rc" 1 "~/.bashrc 不可写时 --with-path 返回非零"
+chmod 644 "$HOME_DIR/.bashrc"
 
 # ===========================================================================
 section "orca-status 只读与查询失败"
-write_fake_orca_state '{"runs":{"runA":{"objective":"x"}},"tasks":{"runA":{"t1":{"id":"t1","title":"T","status":"ready","deps":[],"spec":""}}},"workers":{"runA":[{"dispatchId":"d1","taskId":"t1","state":"dispatched","liveness":"live","workspace":"/x","agent":"codex","model":"m","effort":"high"}]},"gates":[],"messages":[{"id":"m1","type":"question","subject":"Q"}],"current":"runA","next":10,"sends":[]}'
+write_fake_orca_state '{"runs":{"runA":{"objective":"x"},"runB":{"objective":"y"}},"tasks":{"runA":{"t1":{"id":"t1","title":"T","status":"ready","deps":[],"spec":""}},"runB":{}},"workers":{"runA":[{"dispatchId":"d1","runId":"runA","taskId":"t1","state":"dispatched","liveness":"live","workspace":"/x","agent":"codex","model":"m","effort":"high"}],"runB":[]},"gates":[],"messages":[{"id":"m1","runId":"runA","type":"question","subject":"QA"},{"id":"m2","runId":"runB","type":"question","subject":"QB"}],"current":"runA","next":10,"sends":[]}'
 R="$(new_repo)"; cd "$R"
 out="$("$WORKKIT/bin/orca-status" --json 2>"$TMP/st.err")"; rc=$?
 assert_rc "$rc" 0 "orca-status 读取当前绑定 Run"
 if printf '%s' "$out" | jq -e '.run=="runA" and .runSource=="当前绑定" and (.tasks|length)==1 and (.workers|length)==1' >/dev/null; then ok "JSON 结构与来源标记正确"; else bad "orca-status JSON 异常：$out"; fi
 out="$("$WORKKIT/bin/orca-status" --mail --json 2>/dev/null)"; rc=$?
 assert_rc "$rc" 0 "--mail --json 组合可用"
-if printf '%s' "$out" | jq -e '.mail.ok==true and (.mail.messages|length)==1' >/dev/null; then ok "mail peek 返回未读消息"; else bad "mail peek 异常"; fi
-assert_eq "$(jq '.messages|length' "$FAKE_ORCA_STATE")" "1" "peek 不消费邮箱"
+if printf '%s' "$out" | jq -e '.mail.ok==true and (.mail.messages|length)==1 and .mail.messages[0].id=="m1"' >/dev/null; then ok "mail peek 按 Run 隔离并返回未读消息"; else bad "mail peek 异常：$out"; fi
+assert_eq "$(jq '.messages|length' "$FAKE_ORCA_STATE")" "2" "peek 不消费邮箱"
+# fake-orca 非 peek 消费语义验证
+"$BIN/orca" orchestration check --run runA --environment local --json >/dev/null 2>&1
+assert_eq "$(jq '.messages|length' "$FAKE_ORCA_STATE")" "1" "非 peek 消费本 Run 邮件且保留其他 Run 邮件"
+# 3.4：ok=true 但缺列表字段 / 字段类型错误绝不当成空列表
+rc=0; FAKE_ORCA_MALFORMED_SUB=task-list "$WORKKIT/bin/orca-status" --json >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 2 "ok=true 但缺 tasks 数组返回 2"
+rc=0; FAKE_ORCA_BAD_TYPE_SUB=workers,worker-list "$WORKKIT/bin/orca-status" --json >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 2 "ok=true 但 workers 非数组返回 2"
 rc=0; FAKE_ORCA_FAIL_SUB=task-list "$WORKKIT/bin/orca-status" --json >/dev/null 2>"$TMP/stf.err" || rc=$?
 assert_rc "$rc" 2 "查询失败返回 2 而不是空表"
 # 当前绑定查询失败不回落缓存
@@ -647,10 +942,21 @@ else bad "--new-run 未新建 Run：$out"; fi
 
 rc=0; "$WORKKIT/bin/orca-worker" "目标：缺判定" >/dev/null 2>&1 || rc=$?
 assert_rc "$rc" 1 "缺少判定行拒绝派出"
+# 3.4：回执缺 dispatchId 时不覆盖本地 Run 缓存；目标 Task 无效时不切换当前 Run 绑定
+ow_key="$(printf '%s' "$(cd "$(git -C "$R" rev-parse --absolute-git-dir)" && pwd -P)" | sha1sum | cut -c1-12)"
+printf 'runOrig\n' >"$WORKKIT/state/orca/runs/$ow_key.current"
 rc=0; FAKE_ORCA_MISSING_DISPATCH=1 "$WORKKIT/bin/orca-worker" --raw "目标：a
 判定：pytest -q 全过" >"$TMP/ow-miss.out" 2>"$TMP/ow-miss.err" || rc=$?
 assert_rc "$rc" 2 "回执缺 dispatchId 失败"
 assert_contains "$(cat "$TMP/ow-miss.err")" "dispatchId" "缺 ID 明确提示"
+assert_eq "$(cat "$WORKKIT/state/orca/runs/$ow_key.current")" "runOrig" "缺 dispatchId 不覆盖本地 Run 缓存"
+
+write_fake_orca_state '{"runs":{"runA":{"objective":"a"},"runB":{"objective":"b"}},"tasks":{"runA":{},"runB":{}},"workers":{"runA":[],"runB":[]},"current":"runA","next":20,"sends":[],"messages":[]}'
+rc=0; "$WORKKIT/bin/orca-worker" --run runB --task nonexistent --raw "目标：x
+判定：pytest -q 全过" >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 2 "跨 Run 无效 Task 预检失败返回 2"
+assert_eq "$(jq -r '.current' "$FAKE_ORCA_STATE")" "runA" "预检失败不切换会话当前 Run 绑定"
+
 rc=0; "$WORKKIT/bin/orca-worker" --current --no-brief --raw "目标：a
 判定：pytest -q 全过" >/dev/null 2>&1 || rc=$?
 assert_rc "$rc" 0 "--no-brief 退出码为 0"
@@ -694,16 +1000,34 @@ rc=0; "$WORKKIT/bin/orca-worker" --task "$tid" --run runA --raw "错误 spec" >/
 assert_rc "$rc" 2 "已有 Task 摘要不一致拒绝"
 rc=0; "$WORKKIT/bin/orca-worker" --task "$tid" --run runA --raw "$spec_text" >/dev/null 2>"$TMP/ow-task2.err" || rc=$?
 assert_rc "$rc" 0 "已有 Task 摘要一致可启动"
-# 重派：旧 worker 已退出，自动沿用原工作树
-write_fake_orca_state "$(jq -c 'del(.workers.runA[0]) | .workers.runA += [{"dispatchId":"dold","taskId":"told","state":"failed","liveness":"exited","workspace":"'$R'","agent":"codex","model":"m","effort":"high"}]' "$FAKE_ORCA_STATE")"
+# 重派：分开测同任务恢复、跨任务拒绝、活性缺失拒绝、旧进程存活拒绝（拒绝时确认未发 worker-start）
+write_fake_orca_state "$(jq -c --arg tid "$tid" 'del(.workers.runA[0]) | .workers.runA += [{"dispatchId":"dold","runId":"runA","taskId":$tid,"state":"failed","liveness":"exited","workspace":"'$R'","agent":"codex","model":"m","effort":"high"}]' "$FAKE_ORCA_STATE")"
 rc=0; "$WORKKIT/bin/orca-worker" --task "$tid" --retry-of dold --run runA --raw "$spec_text" >"$TMP/ow-retry.out" 2>"$TMP/ow-retry.err" || rc=$?
-assert_rc "$rc" 0 "重派成功"
+assert_rc "$rc" 0 "同一任务已退出旧 Dispatch 重派成功"
 if jq -e '.workers.runA[-1].workspace == "'"$R"'" and (.sends|length)>=1' "$FAKE_ORCA_STATE" >/dev/null 2>&1; then
   ok "重派沿用原工作树并发送续跑说明"
 else bad "重派工作树或续跑说明异常：$(jq -c '.workers.runA[-1], .sends[-1]' "$FAKE_ORCA_STATE")"; fi
-write_fake_orca_state "$(jq -c '.workers.runA += [{"dispatchId":"dlive","taskId":"told","state":"dispatched","liveness":"live","workspace":"'$R'"}]' "$FAKE_ORCA_STATE")"
+
+# 跨任务拒绝（零 worker-start）
+write_fake_orca_state "$(jq -c '.workers.runA += [{"dispatchId":"dother","runId":"runA","taskId":"t_other","state":"failed","liveness":"exited","workspace":"'$R'"}]' "$FAKE_ORCA_STATE")"
+: >"$FAKE_ORCA_CALLS"
+rc=0; "$WORKKIT/bin/orca-worker" --task "$tid" --retry-of dother --run runA --raw "$spec_text" >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" 2 "跨任务旧 Dispatch 拒绝重派"
+if grep -q '"worker-start"' "$FAKE_ORCA_CALLS"; then bad "跨任务拒绝时仍发出了 worker-start"; else ok "跨任务拒绝零启动请求"; fi
+
+# 活性缺失拒绝（即使 state=failed，缺 liveness=exited 仍拒绝，零 worker-start）
+write_fake_orca_state "$(jq -c --arg tid "$tid" '.workers.runA += [{"dispatchId":"dnolive","runId":"runA","taskId":$tid,"state":"failed","workspace":"'$R'"}]' "$FAKE_ORCA_STATE")"
+: >"$FAKE_ORCA_CALLS"
+rc=0; "$WORKKIT/bin/orca-worker" --task "$tid" --retry-of dnolive --run runA --raw "$spec_text" >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" 2 "活性字段缺失拒绝重派"
+if grep -q '"worker-start"' "$FAKE_ORCA_CALLS"; then bad "活性缺失拒绝时仍发出了 worker-start"; else ok "活性缺失拒绝零启动请求"; fi
+
+# 旧进程仍在拒绝（零 worker-start）
+write_fake_orca_state "$(jq -c --arg tid "$tid" '.workers.runA += [{"dispatchId":"dlive","runId":"runA","taskId":$tid,"state":"dispatched","liveness":"live","workspace":"'$R'"}]' "$FAKE_ORCA_STATE")"
+: >"$FAKE_ORCA_CALLS"
 rc=0; "$WORKKIT/bin/orca-worker" --task "$tid" --retry-of dlive --run runA --raw "$spec_text" >/dev/null 2>"$TMP/ow-retry2.err" || rc=$?
 assert_eq "$rc" 2 "原 worker 仍活着拒绝重派"
+if grep -q '"worker-start"' "$FAKE_ORCA_CALLS"; then bad "旧进程仍在时仍发出了 worker-start"; else ok "旧进程仍在拒绝零启动请求"; fi
 
 # ===========================================================================
 section "orca-fanout 校验、幂等与按空位推进"
@@ -749,12 +1073,63 @@ bad_plan cycle $'[task.a]\ntitle="a"\nslot="worker"\nspec="backend.md"\ndeps=["b
 bad_plan unclosed $'[task.a]\ntitle="a\nslot="worker"\nspec="backend.md"'
 bad_plan dup $'[task.a]\ntitle="a"\nslot="worker"\nspec="backend.md"\n[task.a]\ntitle="b"\nslot="worker"\nspec="frontend.md"'
 bad_plan writes $'[task.a]\ntitle="a"\nslot="worker"\nspec="backend.md"\nwrites=["x/"]\n[task.b]\ntitle="b"\nslot="worker"\nspec="frontend.md"\nwrites=["x/y"]'
-printf 'x\n' >"$TMP/outside.md"
-printf '[task.a]\ntitle="a"\nslot="worker"\nspec="../%s"\n' "$(basename "$TMP/outside.md")" >"$PD/escape.conf"
-rc=0; "$WORKKIT/bin/orca-fanout" --dry-run --json "$PD/escape.conf" >/dev/null 2>&1 || rc=$?
-if [ "$rc" -eq 1 ]; then ok "拒绝越界 spec"; else bad "越界 spec 未拒绝（rc=$rc）"; fi
+bad_plan writes_dot $'[task.a]\ntitle="a"\nslot="worker"\nspec="backend.md"\nwrites=["x/"]\n[task.b]\ntitle="b"\nslot="worker"\nspec="frontend.md"\nwrites=["./x/y"]'
+bad_plan writes_omitted $'[task.a]\ntitle="a"\nslot="worker"\nspec="backend.md"\n[task.b]\ntitle="b"\nslot="worker"\nspec="frontend.md"'
+# 3.5：相同有效 spec 分别放在边界内外，核对越界报错原因与零副作用
+cp "$PD/backend.md" "$TMP/outside-valid.md"
+printf '[task.a]\ntitle="a"\nslot="worker"\nspec="backend.md"\nwrites=["api/"]\n' >"$PD/inside.conf"
+printf '[task.a]\ntitle="a"\nslot="worker"\nspec="../%s"\nwrites=["api/"]\n' "$(basename "$TMP/outside-valid.md")" >"$PD/escape.conf"
+rc=0; "$WORKKIT/bin/orca-fanout" --dry-run --json "$PD/inside.conf" >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 0 "边界内同内容有效 spec 通过"
+rm -f "$FAKE_ORCA_CALLS"
+rc=0; "$WORKKIT/bin/orca-fanout" --dry-run --json "$PD/escape.conf" >/dev/null 2>"$TMP/esc.err" || rc=$?
+assert_rc "$rc" 1 "边界外同内容有效 spec 被拒"
+assert_contains "$(cat "$TMP/esc.err")" "越界" "越界 spec 报错原因明确"
+[ -s "$FAKE_ORCA_CALLS" ] && bad "越界 spec 产生了 Orca 副作用" || ok "越界 spec 零副作用"
 
-# 建图 + 推进 + 幂等
+# 软链别名与越界写集拦截
+SLR="$(new_repo)"; cd "$SLR"
+mkdir -p api
+ln -s api api_link
+ln -s /tmp outside_link
+cp "$PD/backend.md" "$SLR/a.md"; cp "$PD/frontend.md" "$SLR/b.md"
+cat >"$SLR/alias.conf" <<'EOF'
+[task.a]
+title = "A"
+slot = "worker"
+spec = "a.md"
+writes = ["api/"]
+[task.b]
+title = "B"
+slot = "worker"
+spec = "b.md"
+writes = ["api_link/x.py"]
+EOF
+rc=0; "$WORKKIT/bin/orca-fanout" --dry-run "$SLR/alias.conf" >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 1 "仓内软链别名写集冲突被拦截"
+cat >"$SLR/extlink.conf" <<'EOF'
+[task.a]
+title = "A"
+slot = "worker"
+spec = "a.md"
+writes = ["outside_link/x.py"]
+EOF
+rc=0; "$WORKKIT/bin/orca-fanout" --dry-run "$SLR/extlink.conf" >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 1 "指向仓外软链写集被拦截"
+
+# 可信检查注册表（给 orca-accept 产出真实绑定验收记录）
+CHECKS_REG="$TMP/checks.json"
+cat >"$CHECKS_REG" <<'EOF'
+{
+  "version": "1.0",
+  "checks": {
+    "pass-check": {"version": "1", "argv": ["python3", "-c", "print('ok')"], "expectExit": 0},
+    "fail-check": {"version": "1", "argv": ["python3", "-c", "import sys; print('fail'); sys.exit(1)"], "expectExit": 0}
+  }
+}
+EOF
+
+# 建图 + 推进 + 幂等 + 真实 orca-accept 验收与产物验证
 write_fake_orca_state '{"runs":{},"tasks":{},"workers":{},"current":null,"next":1,"sends":[],"messages":[]}'
 R="$(new_repo)"; cd "$R"
 out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>"$TMP/f1.err")"; rc=$?
@@ -762,20 +1137,100 @@ assert_rc "$rc" 0 "fanout 首次建图并推进"
 if printf '%s' "$out" | jq -e '.created==2 and .launched==1 and .dispatched[0].name=="backend"' >/dev/null; then
   ok "只派发就绪的 backend"
 else bad "fanout 首次输出异常：$out"; fi
-if jq -e '.workers.run1[0] | .model=="gpt-6.2-astra" and .effort=="max" and .agent=="codex"' "$FAKE_ORCA_STATE" >/dev/null 2>&1; then
+if jq -e --arg m "$want_hard_model" '.workers.run1[0] | .model==$m and .effort=="max" and .agent=="codex"' "$FAKE_ORCA_STATE" >/dev/null 2>&1; then
   ok "hard 槽位正确转发升档"
 else bad "hard 槽位未转发：$(jq -c '.workers.run1' "$FAKE_ORCA_STATE")"; fi
+# B03：计划 writes 自动带入最终 spec
+if jq -e '.tasks.run1[] | select(.title=="接口") | .spec | contains("api")' "$FAKE_ORCA_STATE" >/dev/null 2>&1; then
+  ok "计划 writes 自动写入 Task spec"
+else bad "计划 writes 未带入 spec"; fi
 out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>/dev/null)"; rc=$?
 assert_rc "$rc" 0 "重复执行 fanout"
 if printf '%s' "$out" | jq -e '.created==0 and .reused==true and .launched==0' >/dev/null; then ok "同一计划摘要复用原图、不重复派发"; else bad "重复执行异常：$out"; fi
 assert_eq "$(jq '.tasks.run1 | length' "$FAKE_ORCA_STATE")" "2" "Task 数量未重复增加"
-# 上游完成 -> 下游就绪
+# 上游完成但缺验收 -> 分类为 pendingVerification，下游保持等待
 tid_be="$(jq -r '.workers.run1[0].taskId' "$FAKE_ORCA_STATE")"
+did_be="$(jq -r '.workers.run1[0].dispatchId' "$FAKE_ORCA_STATE")"
 jq --arg id "$tid_be" '.tasks.run1[$id].status="completed" | .workers.run1[0].state="succeeded" | .workers.run1[0].liveness="exited"' "$FAKE_ORCA_STATE" >"$FAKE_ORCA_STATE.tmp" && mv "$FAKE_ORCA_STATE.tmp" "$FAKE_ORCA_STATE"
 out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>/dev/null)"; rc=$?
-assert_rc "$rc" 0 "上游完成后再推进"
-if printf '%s' "$out" | jq -e '.launched==1 and .dispatched[0].name=="frontend"' >/dev/null; then ok "上游完成后才派发下游"; else bad "下游派发异常：$out"; fi
+assert_rc "$rc" 0 "上游完成但缺验收可正常推进"
+if printf '%s' "$out" | jq -e '.launched==0 and (.pendingVerification|map(.name)|index("backend"))!=null and (.waiting|map(.name)|index("frontend"))!=null' >/dev/null 2>&1; then
+  ok "缺验收时上游入 pendingVerification、下游等待"
+else bad "缺验收分类异常：$out"; fi
+
+# 3.5 五类验收验证：错误 Dispatch / 过期篡改产物 / 裸布尔均拦截；真实 orca-accept + 只读快照放行
+printf 'artifact v1\n' >"$R/pred.json"
+"$WORKKIT/bin/orca-accept" --run run1 --task "$tid_be" --dispatch "d-wrong" --registry "$CHECKS_REG" --check-id pass-check --tree "$R" --artifact "$R/pred.json" >/dev/null 2>&1
+out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>/dev/null)"
+assert_eq "$(printf '%s' "$out" | jq -r '.launched')" "0" "错误 Dispatch 的验收记录被拒"
+
+# 裸布尔拒绝
+printf '{"passed":true}\n' >"$WORKKIT/state/orca/acceptance/$tid_be.json"
+out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>/dev/null)"
+assert_eq "$(printf '%s' "$out" | jq -r '.launched')" "0" "无绑定裸布尔验收记录被拒"
+
+# 真实 orca-accept 失败（exit 4）-> 拦截
+rc=0; "$WORKKIT/bin/orca-accept" --run run1 --task "$tid_be" --dispatch "$did_be" --registry "$CHECKS_REG" --check-id fail-check --tree "$R" >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 4 "orca-accept 检查失败返回 4 并写入失败记录"
+out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>/dev/null)"
+assert_eq "$(printf '%s' "$out" | jq -r '.launched')" "0" "失败验收拦截下游"
+
+# 真实 orca-accept 通过 + 产物篡改检测
+"$WORKKIT/bin/orca-accept" --run run1 --task "$tid_be" --dispatch "$did_be" --registry "$CHECKS_REG" --check-id pass-check --tree "$R" --artifact "$R/pred.json" --snapshot-tree >/dev/null 2>&1; rc=$?
+assert_rc "$rc" 0 "orca-accept 独立验收并生成只读快照通过"
+printf 'tampered!\n' >"$R/pred.json"
+out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>/dev/null)"
+assert_eq "$(printf '%s' "$out" | jq -r '.launched')" "0" "产物摘要漂移使验收失效并拦截下游"
+
+# 重新验收通过且产物完好 -> 上游进 completed，放行下游 frontend（并写上游产物说明）
+"$WORKKIT/bin/orca-accept" --run run1 --task "$tid_be" --dispatch "$did_be" --registry "$CHECKS_REG" --check-id pass-check --tree "$R" --artifact "$R/pred.json" --snapshot-tree >/dev/null 2>&1; rc=$?
+assert_rc "$rc" 0 "重新独立验收通过"
+out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>/dev/null)"; rc=$?
+assert_rc "$rc" 0 "有效验收通过后再推进"
+if printf '%s' "$out" | jq -e '.launched==1 and .dispatched[0].name=="frontend" and (.completed|map(.name)|index("backend"))!=null and (.dispatched[0].upstreamArtifacts|length)>=1' >/dev/null 2>&1; then
+  ok "有效验收通过后上游进 completed、放行下游并带出已核验产物"
+else bad "有效验收放行异常：$out"; fi
 if jq -e '.workers.run1[-1] | .agent=="antigravity"' "$FAKE_ORCA_STATE" >/dev/null 2>&1; then ok "frontend 槽位派给 Antigravity"; else bad "frontend agent 异常"; fi
+
+# 报告类依赖（:reported）：负结果报告可放行 :reported 下游，同时阻拦 :accepted 下游
+PR="$(mktemp -d "$TMP/plan-rep.XXXXXX")"
+printf '目标：实验\n判定：pytest -q 全过\n' >"$PR/exp.md"
+printf '目标：写负结果报告\n判定：pytest -q 全过\n' >"$PR/report.md"
+printf '目标：扩大训练\n判定：pytest -q 全过\n' >"$PR/scale.md"
+cat >"$PR/rep.conf" <<'EOF'
+[run]
+objective = "neg-result-test"
+[task.exp]
+title = "实验"
+slot = "worker"
+spec = "exp.md"
+deps = []
+writes = ["exp/"]
+[task.neg_report]
+title = "汇总负结果"
+slot = "worker"
+spec = "report.md"
+deps = ["exp:reported"]
+writes = ["docs/"]
+[task.scale_up]
+title = "扩大实验"
+slot = "worker"
+spec = "scale.md"
+deps = ["exp:accepted"]
+writes = ["train/"]
+EOF
+write_fake_orca_state '{"runs":{},"tasks":{},"workers":{},"current":null,"next":1,"sends":[],"messages":[]}'
+out="$("$WORKKIT/bin/orca-fanout" --json "$PR/rep.conf" 2>/dev/null)"
+tid_exp="$(jq -r '.workers.run1[0].taskId' "$FAKE_ORCA_STATE")"
+did_exp="$(jq -r '.workers.run1[0].dispatchId' "$FAKE_ORCA_STATE")"
+jq --arg id "$tid_exp" '.tasks.run1[$id].status="completed" | .workers.run1[0].state="succeeded" | .workers.run1[0].liveness="exited"' "$FAKE_ORCA_STATE" >"$FAKE_ORCA_STATE.tmp" && mv "$FAKE_ORCA_STATE.tmp" "$FAKE_ORCA_STATE"
+printf '# Negative Result\nNo gain observed.\n' >"$PR/neg.md"
+"$WORKKIT/bin/orca-accept" --kind reported --run run1 --task "$tid_exp" --dispatch "$did_exp" --registry "$CHECKS_REG" --check-id fail-check --report-file "$PR/neg.md" >/dev/null 2>&1; rc=$?
+assert_rc "$rc" 0 "orca-accept --kind reported 记录有效负结果报告"
+out="$("$WORKKIT/bin/orca-fanout" --json "$PR/rep.conf" 2>/dev/null)"; rc=$?
+if printf '%s' "$out" | jq -e '.launched==1 and .dispatched[0].name=="neg_report" and (.waiting|map(.name)|index("scale_up"))!=null' >/dev/null 2>&1; then
+  ok "负结果报告放行 :reported 下游，同时拦截 :accepted 下游"
+else bad "报告类依赖语义异常：$out"; fi
 
 # 上游未完成（pending）时下游保持等待
 write_fake_orca_state '{"runs":{},"tasks":{},"workers":{},"current":null,"next":1,"sends":[],"messages":[]}'
@@ -784,7 +1239,7 @@ out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>/dev/null)"; rc=$?
 assert_rc "$rc" 0 "有依赖的计划首轮"
 if printf '%s' "$out" | jq -e '(.waiting|map(.name))|index("frontend")' >/dev/null; then ok "上游未完成时下游等待"; else bad "下游没有保持等待：$out"; fi
 
-# 并发上限与补派
+# 并发上限与补派（声明互不冲突的 writes）
 PC="$(mktemp -d "$TMP/plan.XXXXXX")"
 for n in a b c d; do printf '目标：%s\n判定：pytest -q 全过\n' "$n" >"$PC/$n.md"; done
 cat >"$PC/p.conf" <<'EOF'
@@ -795,21 +1250,25 @@ title = "A"
 slot = "worker"
 spec = "a.md"
 deps = []
+writes = ["a/"]
 [task.b]
 title = "B"
 slot = "worker"
 spec = "b.md"
 deps = []
+writes = ["b/"]
 [task.c]
 title = "C"
 slot = "worker"
 spec = "c.md"
 deps = []
+writes = ["c/"]
 [task.d]
 title = "D"
 slot = "worker"
 spec = "d.md"
 deps = []
+writes = ["d/"]
 EOF
 write_fake_orca_state '{"runs":{},"tasks":{},"workers":{},"current":null,"next":1,"sends":[],"messages":[]}'
 R="$(new_repo)"; cd "$R"
@@ -818,30 +1277,46 @@ assert_rc "$rc" 0 "受限并发首轮推进"
 if printf '%s' "$out" | jq -e '.launched==2 and (.pendingCapacity|length)==2' >/dev/null; then ok "并发上限 2：派出 2 个、留 2 个 pending"; else bad "并发上限行为异常：$out"; fi
 out2="$("$WORKKIT/bin/orca-fanout" --json --max-concurrent 2 "$PC/p.conf" 2>/dev/null)"; rc=$?
 if printf '%s' "$out2" | jq -e '.launched==0 and (.pendingCapacity|length)==2' >/dev/null; then ok "活跃占满时不重复派发"; else bad "活跃占满时行为异常：$out2"; fi
+# 3.4：worker 状态 failed 但缺 liveness 时仍算活跃，不超额补派
 t_a="$(printf '%s' "$out" | jq -r '.dispatched[0].taskId')"
 t_b="$(printf '%s' "$out" | jq -r '.dispatched[1].taskId')"
-jq --arg a "$t_a" --arg b "$t_b" '.tasks.run1[$a].status="completed" | .tasks.run1[$b].status="completed" | .workers.run1[0].state="succeeded" | .workers.run1[0].liveness="exited" | .workers.run1[1].state="succeeded" | .workers.run1[1].liveness="exited"' "$FAKE_ORCA_STATE" >"$FAKE_ORCA_STATE.tmp" && mv "$FAKE_ORCA_STATE.tmp" "$FAKE_ORCA_STATE"
+jq --arg a "$t_a" --arg b "$t_b" '.tasks.run1[$a].status="completed" | .tasks.run1[$b].status="completed" | .workers.run1[0].state="failed" | del(.workers.run1[0].liveness) | .workers.run1[1].state="succeeded" | .workers.run1[1].liveness="exited"' "$FAKE_ORCA_STATE" >"$FAKE_ORCA_STATE.tmp" && mv "$FAKE_ORCA_STATE.tmp" "$FAKE_ORCA_STATE"
+out_nl="$("$WORKKIT/bin/orca-fanout" --json --max-concurrent 2 "$PC/p.conf" 2>/dev/null)"; rc=$?
+assert_eq "$(printf '%s' "$out_nl" | jq -r '.launched')" "1" "缺 liveness 的 worker 仍计入活跃名额，只补派 1 个"
+jq '.workers.run1[0].liveness="exited"' "$FAKE_ORCA_STATE" >"$FAKE_ORCA_STATE.tmp" && mv "$FAKE_ORCA_STATE.tmp" "$FAKE_ORCA_STATE"
 out="$("$WORKKIT/bin/orca-fanout" --json --max-concurrent 2 "$PC/p.conf" 2>/dev/null)"; rc=$?
-if printf '%s' "$out" | jq -e '.launched==2' >/dev/null; then ok "空出名额后补派剩余两个"; else bad "补派异常：$out"; fi
+if printf '%s' "$out" | jq -e '.launched==1' >/dev/null; then ok "确认退出释放名额后补派最后一个"; else bad "补派异常：$out"; fi
 
-# 本地验收未通过时下游保持等待；通过后才放行
-write_fake_orca_state '{"runs":{},"tasks":{},"workers":{},"current":null,"next":1,"sends":[],"messages":[]}'
-R="$(new_repo)"; cd "$R"
-out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>/dev/null)"; rc=$?
-tid_be="$(jq -r '.workers.run1[0].taskId' "$FAKE_ORCA_STATE")"
-jq --arg id "$tid_be" '.tasks.run1[$id].status="completed" | .workers.run1[0].state="succeeded" | .workers.run1[0].liveness="exited"' "$FAKE_ORCA_STATE" >"$FAKE_ORCA_STATE.tmp" && mv "$FAKE_ORCA_STATE.tmp" "$FAKE_ORCA_STATE"
-mkdir -p "$WORKKIT/state/orca/acceptance"
-printf '{"passed":false}\n' >"$WORKKIT/state/orca/acceptance/$tid_be.json"
-out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>/dev/null)"
-if printf '%s' "$out" | jq -e '.launched==0 and (.waiting[]|select(.name=="frontend")|.reason|contains("验收"))' >/dev/null 2>&1; then
-  ok "本地验收未通过时下游保持等待"
-else bad "验收未通过仍派发下游：$out"; fi
-printf '{"passed":true}\n' >"$WORKKIT/state/orca/acceptance/$tid_be.json"
-out="$("$WORKKIT/bin/orca-fanout" --json "$PD/plan.conf" 2>/dev/null)"
-if printf '%s' "$out" | jq -e '.launched==1 and .dispatched[0].name=="frontend"' >/dev/null 2>&1; then
-  ok "本地验收通过后放行下游"
-else bad "验收通过后未放行：$out"; fi
-rm -f "$WORKKIT/state/orca/acceptance/$tid_be.json"
+# 3.4：跨计划共享同一 Run 并发上限（两个计划并发跑，上限 1 -> 总共只派出 1 个）
+PX="$(mktemp -d "$TMP/xplan.XXXXXX")"
+printf '目标：p1\n判定：pytest -q 全过\n' >"$PX/p1.md"
+printf '目标：p2\n判定：pytest -q 全过\n' >"$PX/p2.md"
+printf '[run]\nobjective="x1"\n[task.t1]\ntitle="T1"\nslot="worker"\nspec="p1.md"\nwrites=["x1/"]\n' >"$PX/p1.conf"
+printf '[run]\nobjective="x2"\n[task.t2]\ntitle="T2"\nslot="worker"\nspec="p2.md"\nwrites=["x2/"]\n' >"$PX/p2.conf"
+write_fake_orca_state '{"runs":{"runShare":{"objective":"shared"}},"tasks":{"runShare":{}},"workers":{"runShare":[]},"current":"runShare","next":1,"sends":[],"messages":[]}'
+FAKE_ORCA_START_DELAY=0.4 "$WORKKIT/bin/orca-fanout" --run runShare --max-concurrent 1 --json "$PX/p1.conf" >"$TMP/px1.json" 2>/dev/null &
+pid_px1=$!
+FAKE_ORCA_START_DELAY=0.4 "$WORKKIT/bin/orca-fanout" --run runShare --max-concurrent 1 --json "$PX/p2.conf" >"$TMP/px2.json" 2>/dev/null &
+pid_px2=$!
+wait "$pid_px1"; wait "$pid_px2"
+total_shared="$(jq '.workers.runShare | length' "$FAKE_ORCA_STATE")"
+assert_eq "$total_shared" "1" "跨计划共享同一 Run 且上限 1 时总派出恰好 1 个"
+
+# 3.4：Task 创建成功但丢回执 -> 首次退出 2，重试对账认领不重复建 Task
+PL="$(mktemp -d "$TMP/plan-lost.XXXXXX")"
+printf '目标：丢回执测试\n判定：pytest -q 全过\n' >"$PL/one.md"
+printf '[run]\nobjective="lost-receipt"\n[task.one]\ntitle="唯一任务"\nslot="worker"\nspec="one.md"\nwrites=["api/"]\n' >"$PL/lost.conf"
+write_fake_orca_state '{"runs":{"runL":{"objective":"lost"}},"tasks":{"runL":{}},"workers":{"runL":[]},"current":"runL","next":1,"sends":[],"messages":[]}'
+rc=0; FAKE_ORCA_DROP_RECEIPT_SUB=task-create "$WORKKIT/bin/orca-fanout" --run runL --create-only --json "$PL/lost.conf" >/dev/null 2>"$TMP/lost.err" || rc=$?
+assert_rc "$rc" 2 "task-create 丢回执返回 2"
+assert_eq "$(jq '.tasks.runL | length' "$FAKE_ORCA_STATE")" "1" "远端确已建 1 个 Task"
+out="$("$WORKKIT/bin/orca-fanout" --run runL --create-only --json "$PL/lost.conf" 2>/dev/null)"; rc=$?
+assert_rc "$rc" 0 "重试自动对账认领已建 Task"
+assert_eq "$(jq '.tasks.runL | length' "$FAKE_ORCA_STATE")" "1" "对账认领后远端仍只有 1 个 Task（不重复建图）"
+
+# 3.4：ok=true 但缺 workers 列表字段 -> 返回 2，不按 0 活跃放行
+rc=0; FAKE_ORCA_MALFORMED_SUB=worker-list "$WORKKIT/bin/orca-fanout" --run runL --json "$PL/lost.conf" >/dev/null 2>&1 || rc=$?
+assert_rc "$rc" 2 "worker-list 缺列表字段返回 2 不当成零活跃"
 
 # Run 查询遇到未知错误：不清理原图、不重复建图
 write_fake_orca_state '{"runs":{},"tasks":{},"workers":{},"current":null,"next":1,"sends":[],"messages":[]}'

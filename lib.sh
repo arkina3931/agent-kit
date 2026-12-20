@@ -111,6 +111,20 @@ ak_slot_vars() {
   esac
 }
 
+ak_slot_desc() {
+  case "$1" in
+    worker)          printf 'Codex 后端/日常（AK_WORKER_*）\n' ;;
+    hard)            printf '攻坚档（AK_HARD_*）\n' ;;
+    frontend)        printf 'AGY 前端实现（AK_FRONTEND_*）\n' ;;
+    review)          printf 'Codex 审查常规档（AK_REVIEW_MODEL / AK_REVIEW_EFFORT）\n' ;;
+    review-critical) printf 'Codex 审查深审档（AK_REVIEW_MODEL / AK_REVIEW_CRITICAL_EFFORT）\n' ;;
+    gemini-plan)     printf 'Gemini 方案/侦察/普查（AK_GEMINI_PLAN_*）\n' ;;
+    gemini-copy)     printf 'Gemini 文案（AK_GEMINI_COPY_*）\n' ;;
+    gemini-risk)     printf 'Gemini 风险（AK_GEMINI_RISK_*）\n' ;;
+    *) return 1 ;;
+  esac
+}
+
 # 取一个槽位。用法：ak_slot <模型变量名> <档位变量名>
 # 两个都必须非空，档位还必须在合法阶梯里。
 ak_slot() {
@@ -199,18 +213,193 @@ ak_orca_orchestration() {
 }
 
 # 取当前会话围栏绑定的 Run。stdout 输出 runId（可能为空：没有绑定）。
-# 返回 0 表示 Orca 明确答复；非 0 表示查询失败，调用方不得把失败当成「没有绑定」。
+# 返回 0 表示 Orca 明确答复；非 0 表示查询失败或响应结构异常，调用方不得把失败当成「没有绑定」。
 ak_orca_bound_run() {
   local bin="$1" t="${2:-20}" out rc
   out="$(ak_orca_orchestration "$bin" "$t" run-current)"
   rc=$?
   [ "$rc" -eq 0 ] || { printf 'orca run-current 调用失败（exit %s）：%s\n' "$rc" "$(ak_orca_error "$out")" >&2; return 2; }
-  if ! printf '%s' "$out" | jq -e '.ok == true' >/dev/null 2>&1; then
-    printf 'orca run-current 返回错误：%s\n' "$(ak_orca_error "$out")" >&2
+  if ! printf '%s' "$out" | jq -e '.ok == true and (.result | type == "object") and (.result | has("runId")) and (.result.runId == null or (.result.runId | type == "string"))' >/dev/null 2>&1; then
+    printf 'orca run-current 返回错误或结构不完整：%s\n' "$(ak_orca_error "$out")" >&2
     return 2
   fi
   printf '%s' "$out" | jq -r '.result.runId // empty'
   return 0
+}
+
+# 校验 Orca 列表类响应：严格区分「空数组」与「缺字段/非数组」，防止把未知响应当成零。
+ak_orca_check_list_response() { # <raw_json> <field_name>
+  local raw="$1" field="$2"
+  printf '%s' "$raw" | jq -e --arg f "$field" \
+    '.ok == true and (.result | type == "object") and (.result | has($f)) and (.result[$f] | type == "array")' \
+    >/dev/null 2>&1
+}
+
+# ---- 物理工作树身份、进程活性、凭据路径与 JSON Schema 校验 -----------------
+# 规范化的物理 Git 工作树根：所有写入、锁与删除入口统一按此定位，不因从子目录启动而失配。
+ak_worktree_root() { # <dir>
+  local d="$1" top
+  [ -d "$d" ] || return 1
+  top="$(git -C "$d" rev-parse --show-toplevel 2>/dev/null)" || return 1
+  (cd "$top" && pwd -P)
+}
+
+ak_worktree_lock_key() { # <dir>
+  local root
+  root="$(ak_worktree_root "$1")" || return 1
+  printf '%s' "$root" | sha1sum | cut -c1-12
+}
+
+# 核对 PID 是否在本机存活（排除僵尸进程）。
+# 返回：0 存活；1 确认已退出（同主机）；2 无法确认（跨主机或缺 PID）。
+ak_pid_alive() { # <pid> [owner_host]
+  local pid="$1" owner_host="${2:-}" cur_host
+  cur_host="$(hostname 2>/dev/null || printf host)"
+  [ -n "$pid" ] || return 2
+  case "$pid" in ''|*[!0-9]*) return 2 ;; esac
+  if [ -n "$owner_host" ] && [ "$owner_host" != "$cur_host" ]; then
+    return 2
+  fi
+  if ! kill -0 "$pid" 2>/dev/null; then
+    return 1
+  fi
+  # Linux /proc 核对僵尸态（Z/X 视为已退出）
+  if [ -r "/proc/$pid/stat" ]; then
+    local st
+    st="$(awk -F') ' '{print substr($2,1,1)}' "/proc/$pid/stat" 2>/dev/null || true)"
+    case "$st" in Z|X|x) return 1 ;; esac
+  fi
+  return 0
+}
+
+# 判断相对路径是否属于常见凭据/密钥文件（示例模板除外）。
+ak_is_secret_path() { # <repo_rel_path>
+  local p="$1" base lower
+  base="${p##*/}"
+  lower="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
+  case "$lower" in
+    .env.example|.env.sample|.env.template|.env.dist|*.example|*.sample|*.template)
+      return 1 ;;
+  esac
+  if printf '%s' "$p" | grep -Eiq '(^|/)\.env(\.[^/]+)?$|(^|/)(id_rsa|id_ed25519|id_ecdsa|id_dsa)(\.[^/]+)?$|(^|/)(credentials|secrets?)\.(json|ya?ml|toml|env|ini|conf)$|\.(pem|key|p12|pfx|jks)$'; then
+    return 0
+  fi
+  return 1
+}
+
+# 运行时 JSON Schema 校验（不依赖第三方包，直接用同一份 schema JSON 文件）。
+# 用法：ak_validate_json_schema <schema_file> <data_file>
+ak_validate_json_schema() {
+  local schema_file="$1" data_file="$2"
+  command -v python3 >/dev/null 2>&1 || { printf '缺少 python3，无法校验 JSON Schema\n' >&2; return 2; }
+  python3 - "$schema_file" "$data_file" <<'PY'
+import json, re, sys
+
+schema_path, data_path = sys.argv[1], sys.argv[2]
+try:
+    with open(schema_path, "r", encoding="utf-8") as f:
+        schema = json.load(f)
+except Exception as exc:
+    sys.stderr.write(f"schema 读取失败: {exc}\n")
+    sys.exit(2)
+
+try:
+    with open(data_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception as exc:
+    sys.stderr.write(f"JSON 解析失败: {exc}\n")
+    sys.exit(1)
+
+def type_ok(val, expected):
+    if expected == "object":
+        return isinstance(val, dict)
+    if expected == "array":
+        return isinstance(val, list)
+    if expected == "string":
+        return isinstance(val, str)
+    if expected == "boolean":
+        return isinstance(val, bool)
+    if expected == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if expected == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if expected == "null":
+        return val is None
+    return True
+
+def validate(val, sch, path="$"):
+    if not isinstance(sch, dict):
+        return []
+    errs = []
+    if "type" in sch:
+        t = sch["type"]
+        allowed = t if isinstance(t, list) else [t]
+        if not any(type_ok(val, x) for x in allowed):
+            errs.append(f"{path}: 类型不符，期望 {t}")
+            return errs
+    if "const" in sch and val != sch["const"]:
+        errs.append(f"{path}: 值不等于常量 {sch['const']!r}")
+    if "enum" in sch and val not in sch["enum"]:
+        errs.append(f"{path}: 值 {val!r} 不在允许集合 {sch['enum']!r}")
+    if isinstance(val, str):
+        if "minLength" in sch and len(val) < sch["minLength"]:
+            errs.append(f"{path}: 字符串长度小于 {sch['minLength']}")
+        if "maxLength" in sch and len(val) > sch["maxLength"]:
+            errs.append(f"{path}: 字符串长度大于 {sch['maxLength']}")
+        if "pattern" in sch and not re.search(sch["pattern"], val):
+            errs.append(f"{path}: 不匹配正则 {sch['pattern']}")
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if "minimum" in sch and val < sch["minimum"]:
+            errs.append(f"{path}: 小于最小值 {sch['minimum']}")
+        if "maximum" in sch and val > sch["maximum"]:
+            errs.append(f"{path}: 大于最大值 {sch['maximum']}")
+    if isinstance(val, dict):
+        for req in sch.get("required", []):
+            if req not in val:
+                errs.append(f"{path}: 缺少必填字段 {req}")
+        props = sch.get("properties", {})
+        addl = sch.get("additionalProperties", True)
+        for k, v in val.items():
+            if k in props:
+                errs.extend(validate(v, props[k], f"{path}.{k}"))
+            elif addl is False:
+                errs.append(f"{path}: 不允许额外字段 {k}")
+            elif isinstance(addl, dict):
+                errs.extend(validate(v, addl, f"{path}.{k}"))
+    if isinstance(val, list):
+        if "minItems" in sch and len(val) < sch["minItems"]:
+            errs.append(f"{path}: 数组元素少于 {sch['minItems']}")
+        if "maxItems" in sch and len(val) > sch["maxItems"]:
+            errs.append(f"{path}: 数组元素多于 {sch['maxItems']}")
+        if sch.get("uniqueItems"):
+            seen = []
+            for item in val:
+                if item in seen:
+                    errs.append(f"{path}: 数组含重复项")
+                    break
+                seen.append(item)
+        if "items" in sch and isinstance(sch["items"], dict):
+            for idx, item in enumerate(val):
+                errs.extend(validate(item, sch["items"], f"{path}[{idx}]"))
+    if "allOf" in sch:
+        for sub in sch["allOf"]:
+            errs.extend(validate(val, sub, path))
+    if "anyOf" in sch:
+        if not any(len(validate(val, sub, path)) == 0 for sub in sch["anyOf"]):
+            errs.append(f"{path}: 不满足 anyOf 中任一条件")
+    if "oneOf" in sch:
+        matched = sum(1 for sub in sch["oneOf"] if len(validate(val, sub, path)) == 0)
+        if matched != 1:
+            errs.append(f"{path}: 必须恰好满足 oneOf 中的一个条件（命中 {matched} 个）")
+    return errs
+
+errors = validate(data, schema)
+if errors:
+    for e in errors[:20]:
+        sys.stderr.write(e + "\n")
+    sys.exit(1)
+sys.exit(0)
+PY
 }
 
 # Gemini 的档位写在模型 id 末尾，所以合起来。
@@ -232,9 +421,10 @@ ak_gemini_id() {
 
 # ---- 简报的「判定：」行 ----------------------------------------------------
 # orca-worker / codex-worker / orca-fanout 共用这一条规则，只改这里。
-# 合格 = 至少一行「判定：」后面跟着真实内容；占位符 <…> 和填充词不算。
-AK_VERDICT_HINT='判定要写一条可执行命令加通过阈值，例如：判定：pytest -q 全过，且 python bench.py 的 p95 低于 20ms
-占位符 <…>、TODO / TBD / 待定 / 无 / 略 这类填充词不算。没有客观判据的任务别写成大目标。'
+# 合格 = 至少一行「判定：」同时写明可执行命令/可信检查编号与客观通过条件；
+# 占位符 <…>、填充词、孤立无意义词（如 abc123）均不算。
+AK_VERDICT_HINT='判定要写一条可执行命令（或可信检查编号 check:<id>）加客观通过条件，例如：判定：pytest -q 全过，且 python bench.py 的 p95 低于 20ms
+占位符 <…>、TODO / TBD / 待定 / 无 / 略、或单个无条件词都不算。没有客观判据的任务别写成大目标。'
 
 ak_has_verdict() {
   local v
@@ -244,9 +434,15 @@ ak_has_verdict() {
     # 占位词、空话不算判定
     grep -qiE '^(todo|tbd|tba|fixme|xxx)([^a-z0-9_]|$)|^(待定|待补|待填)|^(无|略|暂无|同上|见上|n/?a|none|-+|\.{3}|…+)[。.！!]?$' <<<"$v" && continue
     grep -qiE '^(看起来|看着|感觉|应该|大概|差不多|可以|行|好的|没问题|跑一下|试一下|先跑|看情况)[[:space:][:punct:]，。]*' <<<"$v" && continue
-    # 至少要有可识别的命令/检查标识（ASCII token）和一条可核对的成功条件（数字/比较/通过类词）
-    if printf '%s' "$v" | grep -qE '[A-Za-z][A-Za-z0-9_.-]{2,}' \
-       && printf '%s' "$v" | grep -qE '[0-9]|全过|通过|成功|退出|低于|高于|不超过|等于|一致|无报错|无错误|=|<|>'; then
+    # 必须是「可信检查编号 + 条件」或「可执行命令/路径 + 独立通过条件」（禁止单个孤立词如 abc123 蒙混过关）
+    if printf '%s' "$v" | grep -qE '(^|[[:space:]])(check:[A-Za-z0-9_.-]+|检查编号[：:][[:space:]]*[A-Za-z0-9_.-]+)' \
+       && printf '%s' "$v" | grep -qE '全过|通过|成功|退出|低于|高于|不超过|不少于|等于|一致|无报错|无错误|pass|ok|==|!=|<=|>=|<|>|='; then
+      return 0
+    fi
+    # 至少包含空格或比较符分隔的两个独立部分（命令/入口 + 条件）
+    if printf '%s' "$v" | grep -qE '[[:space:]]|==|!=|<=|>=|<|>|=' \
+       && printf '%s' "$v" | grep -qE '(^|[[:space:]`])(\./[A-Za-z0-9_./-]+|[A-Za-z][A-Za-z0-9_.-]+([[:space:]]+-[A-Za-z0-9-]+|[[:space:]]+[A-Za-z0-9_./:-]+)?)' \
+       && printf '%s' "$v" | grep -qE '全过|通过|成功|退出[[:space:]]*0|退出码|低于|高于|不超过|不少于|等于|一致|无报错|无错误|==|!=|<=|>=|<|>|=|\b(pass|passed|0 errors|0 failed)\b'; then
       return 0
     fi
   done < <(grep -E '^[[:space:]>*-]*判定[*]{0,2}(:|：)' <<<"$1")
@@ -254,9 +450,9 @@ ak_has_verdict() {
 }
 
 # 唯一的 worker 最终 spec 组装点：orca-worker 直接派活与 orca-fanout 建 Task 共用。
-# 用法：ak_worker_spec <任务简报> <worker|hard|frontend>
+# 用法：ak_worker_spec <任务简报> <worker|hard|frontend> [declared_writes_csv]
 ak_worker_spec() {
-  local msg="$1" role="${2:-worker}"
+  local msg="$1" role="${2:-worker}" writes_csv="${3:-}"
   case "$role" in
     frontend)
       printf '角色：前端实现态（Orca worker / Antigravity）。遵守仓库根目录 GEMINI.md 的模式 B 边界：\n'
@@ -267,6 +463,9 @@ ak_worker_spec() {
       printf '只改简报允许的目录，不碰受保护文件；契约、锁死项与判定以下面简报为准。\n\n'
       ;;
   esac
+  if [ -n "$writes_csv" ]; then
+    printf '计划声明可写路径（writes）：%s（不得写入此范围之外的路径）\n\n' "$writes_csv"
+  fi
   printf '%s\n' "$msg"
   printf '\n%s\n' '验收：用实证证明做完了。汇报的「验证」里写跑过的命令和关键输出（测试结果、基准数字、改动前后对比）；没跑写「未运行」，不写「应该没问题」。'
 }

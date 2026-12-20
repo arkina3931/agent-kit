@@ -29,7 +29,7 @@ cd "$KIT" || { printf 'rules-lint: 进不去 %s\n' "$KIT" >&2; exit 1; }
 # 已移除、不该再出现在文字里的工具；踩过的错拼。
 REMOVED='pstack'
 TYPOS='oraca'
-SCRIPTS='agy-ask|orca-worker|orca-fanout|orca-status|codex-worker|codex-review|worktree-new|project-init|ccf-init|rules-lint|slot|probe'
+SCRIPTS='agy-ask|orca-worker|orca-fanout|orca-status|orca-accept|codex-worker|codex-review|worktree-new|project-init|ccf-init|rules-lint|slot|probe'
 
 DOCS=()
 for f in rules/*.md templates/*.md skills/README.md skills/*/SKILL.md README.md; do
@@ -92,12 +92,25 @@ while IFS= read -r l; do hit 已移除 "$l"; done \
 while IFS= read -r l; do hit 错拼 "$l"; done \
   < <(grep -HniE "$TYPOS" "${DOCS[@]}" "${CODE[@]}" 2>/dev/null)
 
-# ---- 5. 文档里的参数必须在脚本里存在 --------------------------------------
+# ---- 5. 文档里的脚本必须可执行、语法有效，且参数实际出现在选项解析中 -------
+declare -A SCRIPT_CHECKED=()
 while IFS=: read -r file line match; do
   s="${match%% *}"
   if [ ! -f "bin/$s" ]; then hit 参数 "$file:$line: bin/$s 不存在"; continue; fi
+  if [ -z "${SCRIPT_CHECKED[$s]:-}" ]; then
+    SCRIPT_CHECKED["$s"]=1
+    [ -x "bin/$s" ] || hit 脚本 "bin/$s 不可执行"
+    bash -n "bin/$s" 2>/dev/null || hit 脚本 "bin/$s 语法检查失败"
+  fi
   for flag in $(printf '%s\n' "$match" | grep -oE -e '--[a-z][a-z-]*[a-z]'); do
-    grep -qF -e "$flag" "bin/$s" || hit 参数 "$file:$line: $s $flag —— bin/$s 里没有这个参数"
+    # 剥掉纯注释行后检查参数是否真的出现在选项解析代码中（不用 pipe+grep -q 防 pipefail/SIGPIPE）
+    if ! awk -v pat="(^|[^A-Za-z0-9_-])${flag}([^A-Za-z0-9_-]|$)" '
+      /^[[:space:]]*#/ { next }
+      $0 ~ pat { found = 1; exit 0 }
+      END { exit(found ? 0 : 1) }
+    ' "bin/$s"; then
+      hit 参数 "$file:$line: $s $flag —— bin/$s 的选项解析里没有这个参数"
+    fi
   done
 done < <(grep -HnoE "\b($SCRIPTS)( +[^ \`\"|)，。]+)*" "${DOCS[@]}" 2>/dev/null)
 

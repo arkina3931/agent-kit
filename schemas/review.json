@@ -4,7 +4,7 @@
     "verdict": {
       "type": "string",
       "enum": ["pass", "block"],
-      "description": "pass when there is no BLOCKER and every previous finding is verified fixed; block otherwise"
+      "description": "pass when there is no BLOCKER and every previous BLOCKER finding is verified closed; block otherwise"
     },
     "round": {
       "type": "integer",
@@ -16,10 +16,12 @@
     },
     "blockers": {
       "type": "integer",
+      "minimum": 0,
       "description": "number of BLOCKER findings"
     },
     "nits": {
       "type": "integer",
+      "minimum": 0,
       "description": "number of NIT findings"
     },
     "findings": {
@@ -30,19 +32,21 @@
           "severity": {
             "type": "string",
             "enum": ["BLOCKER", "NIT"],
-            "description": "BLOCKER only when it loses data, computes a wrong number, crosses a permission boundary, sends something wrong to a third party, or crashes on a reachable path"
+            "description": "grading criteria are defined exclusively in rules/CODEX.md (review-policy block)"
           },
           "title": {
             "type": "string",
+            "minLength": 1,
             "description": "one line, what is wrong"
           },
           "where": {
             "type": "string",
+            "minLength": 1,
             "description": "file:line"
           },
           "trigger": {
             "type": "string",
-            "description": "the concrete inputs or state that make it happen; for a BLOCKER this is mandatory and must be a reachable path"
+            "description": "the concrete inputs or state that make it happen; mandatory and non-empty for a BLOCKER"
           },
           "impact": {
             "type": "string",
@@ -69,16 +73,18 @@
         "properties": {
           "ref": {
             "type": "string",
+            "minLength": 1,
             "description": "the prior finding reference printed in the brief, e.g. P1"
           },
           "status": {
             "type": "string",
-            "enum": ["fixed", "still_present", "needs_check"],
-            "description": "fixed requires concrete evidence from the current candidate"
+            "enum": ["fixed", "false_positive", "still_present", "needs_check"],
+            "description": "fixed requires candidate changes and concrete verifiable evidence; false_positive requires verifiable counter-evidence"
           },
           "evidence": {
             "type": "string",
-            "description": "the file/line/command/output that proves the status"
+            "minLength": 1,
+            "description": "non-blank file:line / command / output that proves the status"
           }
         },
         "required": ["ref", "status", "evidence"],

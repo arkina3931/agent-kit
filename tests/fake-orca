@@ -2,35 +2,49 @@
 """离线测试用的假 Orca CLI：按 env 里的状态文件维护 Run/Task/worker，返回真实形状的 JSON。
 
 环境变量：
-  FAKE_ORCA_STATE        状态文件路径（JSON）
-  FAKE_ORCA_CALLS        可选：每次调用追加一行（JSON 参数）
-  FAKE_ORCA_DOWN=1       status 也返回不可达
-  FAKE_ORCA_FAIL_SUB     orchestration 子命令失败（逗号分隔，如 task-list,run-current）
-  FAKE_ORCA_FAIL_START=1 worker-start 返回 ok:false
+  FAKE_ORCA_STATE              状态文件路径（JSON）
+  FAKE_ORCA_CALLS              可选：每次调用追加一行（JSON 参数）
+  FAKE_ORCA_DOWN=1             status 也返回不可达
+  FAKE_ORCA_FAIL_SUB           orchestration 子命令失败（逗号分隔，如 task-list,run-current）
+  FAKE_ORCA_MALFORMED_SUB      返回 ok=true 但缺列表字段的子命令（逗号分隔）
+  FAKE_ORCA_BAD_TYPE_SUB       返回 ok=true 但列表字段类型错误的子命令（逗号分隔）
+  FAKE_ORCA_DROP_RECEIPT_SUB   写完远端状态后丢弃回执并返回错误（逗号分隔，如 task-create,run-create）
+  FAKE_ORCA_FAIL_START=1       worker-start 返回 ok:false
   FAKE_ORCA_MISSING_DISPATCH=1 worker-start 回执不给 dispatchId
+  FAKE_ORCA_RUN_MISMATCH=1     worker-start 回执给错误的 runId
+  FAKE_ORCA_START_DELAY        可选：worker-start 睡眠秒数（用于并发竞争测试）
 状态结构：
   {"runs":{run:{objective}},
-   "tasks":{run:{task:{id,title,status,deps,spec}}},
-   "workers":{run:[{dispatchId,taskId,state,liveness,workspace,agent,model,effort}]},
-   "current":run|null, "next":n, "sends":[], "messages":[]}
+   "tasks":{run:{task:{id,title,status,deps,spec,notes}}},
+   "workers":{run:[{dispatchId,runId,taskId,state,liveness,workspace,agent,model,effort}]},
+   "current":run|null, "next":n, "sends":[], "messages":[], "gates":[]}
 """
+import fcntl
 import json
 import os
 import pathlib
 import sys
+import time
 
 state_path = pathlib.Path(os.environ["FAKE_ORCA_STATE"])
+lock_path = pathlib.Path(str(state_path) + ".lock")
+lock_path.parent.mkdir(parents=True, exist_ok=True)
+lock_fd = open(lock_path, "a+")
+fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+
 if state_path.exists():
     state = json.loads(state_path.read_text())
 else:
     state = {"runs": {}, "tasks": {}, "workers": {}, "current": None,
-             "next": 1, "sends": [], "messages": []}
-for k in ("runs", "tasks", "workers", "sends", "messages"):
-    state.setdefault(k, [] if k in ("sends", "messages") else {})
+             "next": 1, "sends": [], "messages": [], "gates": []}
+for k in ("runs", "tasks", "workers", "sends", "messages", "gates"):
+    state.setdefault(k, [] if k in ("sends", "messages", "gates") else {})
 
 
 def save():
-    state_path.write_text(json.dumps(state))
+    tmp = pathlib.Path(str(state_path) + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, state_path)
 
 
 def out(obj, rc=0):
@@ -40,6 +54,10 @@ def out(obj, rc=0):
 
 def err(code, message, rc=1):
     out({"ok": False, "error": {"code": code, "message": message}}, rc)
+
+
+def csv_env(name):
+    return [s.strip() for s in os.environ.get(name, "").split(",") if s.strip()]
 
 
 calls = os.environ.get("FAKE_ORCA_CALLS")
@@ -58,8 +76,16 @@ if args[:1] != ["orchestration"]:
     err("bad_request", "unsupported: " + " ".join(args))
 
 sub = args[1] if len(args) > 1 else ""
-if sub in [s for s in os.environ.get("FAKE_ORCA_FAIL_SUB", "").split(",") if s]:
+if sub in csv_env("FAKE_ORCA_FAIL_SUB"):
     err("simulated_failure", f"simulated failure for {sub}")
+if sub in csv_env("FAKE_ORCA_MALFORMED_SUB"):
+    out({"ok": True, "result": {}})
+if sub in csv_env("FAKE_ORCA_BAD_TYPE_SUB"):
+    bad_field = {
+        "task-list": "tasks", "worker-list": "workers", "gate-list": "gates",
+        "run-list": "runs", "check": "messages", "run-current": "runId",
+    }.get(sub, "items")
+    out({"ok": True, "result": {bad_field: 12345}})
 
 rest = args[2:]
 opts = {}
@@ -76,6 +102,7 @@ while i < len(rest):
     else:
         i += 1
 run_id = opts.get("--run") or opts.get("--id")
+drop_subs = csv_env("FAKE_ORCA_DROP_RECEIPT_SUB")
 
 
 def nid(prefix):
@@ -94,6 +121,8 @@ if sub == "run-create":
     state["workers"][rid] = []
     state["current"] = rid
     save()
+    if "run-create" in drop_subs:
+        err("receipt_lost", "simulated dropped receipt after remote run-create")
     out({"ok": True, "result": {"runId": rid}})
 
 if sub == "run-show":
@@ -129,14 +158,16 @@ if sub == "task-create":
     state["tasks"][run_id][tid] = {
         "id": tid, "title": opts.get("--task-title", ""),
         "status": "ready" if not deps else "pending",
-        "deps": deps, "spec": spec,
+        "deps": deps, "spec": spec, "notes": [],
     }
     save()
+    if "task-create" in drop_subs:
+        err("receipt_lost", "simulated dropped receipt after remote task-create")
     out({"ok": True, "result": {"taskId": tid}})
 
 
-def resolve_pending(run_id):
-    ts = state["tasks"][run_id]
+def resolve_pending(rid):
+    ts = state["tasks"][rid]
     for t in ts.values():
         if t["status"] == "pending" and all(
             ts[d]["status"] == "completed" for d in t.get("deps", []) if d in ts
@@ -148,8 +179,12 @@ if sub == "task-list":
     if run_id not in state["runs"]:
         err("run_not_found", "no run")
     resolve_pending(run_id)
+    include_spec = os.environ.get("FAKE_ORCA_TASK_SPEC_IN_LIST") == "1"
     out({"ok": True, "result": {"tasks": [
-        {"id": t["id"], "title": t["title"], "status": t["status"]}
+        {
+            "id": t["id"], "title": t["title"], "status": t["status"],
+            **({"spec": t.get("spec", "")} if include_spec else {}),
+        }
         for t in state["tasks"][run_id].values()
     ]}})
 
@@ -159,6 +194,9 @@ if sub == "worker-list":
     out({"ok": True, "result": {"workers": state["workers"][run_id]}})
 
 if sub == "worker-start":
+    delay = float(os.environ.get("FAKE_ORCA_START_DELAY", "0") or 0)
+    if delay > 0:
+        time.sleep(delay)
     if os.environ.get("FAKE_ORCA_FAIL_START") == "1":
         err("start_failed", "simulated worker-start failure")
     if run_id not in state["runs"]:
@@ -180,24 +218,32 @@ if sub == "worker-start":
     else:
         tree = "/tmp/fake-tree-" + did
     state["workers"][run_id].append({
-        "dispatchId": did, "taskId": tid, "state": "dispatched", "liveness": "live",
+        "dispatchId": did, "runId": run_id, "taskId": tid, "state": "dispatched", "liveness": "live",
         "workspace": tree, "agent": opts.get("--agent"),
         "model": opts.get("--model"), "effort": opts.get("--effort"),
     })
     if tid:
         state["tasks"][run_id][tid]["status"] = "dispatched"
     save()
-    res = {"dispatchId": did, "taskId": tid, "runId": run_id, "workspace": tree}
+    res = {
+        "dispatchId": did, "taskId": tid, "runId": run_id, "workspace": tree,
+        "effectiveAgent": opts.get("--agent"), "effectiveModel": opts.get("--model"),
+        "effectiveEffort": opts.get("--effort"),
+    }
     if os.environ.get("FAKE_ORCA_MISSING_DISPATCH") == "1":
         res.pop("dispatchId")
+    if os.environ.get("FAKE_ORCA_RUN_MISMATCH") == "1":
+        res["runId"] = "run-wrong"
     out({"ok": True, "result": res})
 
 if sub == "worker-show":
     did = opts.get("--dispatch")
-    for ws in state["workers"].values():
+    for rid, ws in state["workers"].items():
         for w in ws:
             if w["dispatchId"] == did:
-                out({"ok": True, "result": w})
+                res = dict(w)
+                res.setdefault("runId", rid)
+                out({"ok": True, "result": res})
     err("not_found", "no dispatch")
 
 if sub == "send":
@@ -209,15 +255,40 @@ if sub == "send":
     out({"ok": True, "result": {"dispatchId": nid("d")}})
 
 if sub == "check":
-    out({"ok": True, "result": {"messages": state.get("messages", [])}})
+    # 按 Run 隔离邮箱，严格区分 --peek 与消费语义
+    is_peek = bool(opts.get("--peek"))
+    msgs = state.get("messages", [])
+    matched = []
+    remaining = []
+    for m in msgs:
+        m_run = m.get("runId")
+        in_scope = (run_id is None) or (m_run is None) or (m_run == run_id)
+        if in_scope:
+            matched.append(m)
+            if is_peek:
+                remaining.append(m)
+        else:
+            remaining.append(m)
+    if not is_peek:
+        state["messages"] = remaining
+        save()
+    out({"ok": True, "result": {"messages": matched}})
 
 if sub == "gate-list":
-    out({"ok": True, "result": {"gates": state.get("gates", [])}})
+    gates = state.get("gates", [])
+    if run_id is not None:
+        gates = [g for g in gates if g.get("runId") in (None, run_id)]
+    out({"ok": True, "result": {"gates": gates}})
 
 if sub == "worker-read":
     out({"ok": True, "result": {"output": "ok"}})
 
 if sub == "task-update":
+    tid = opts.get("--task")
+    note = opts.get("--note")
+    if run_id in state["tasks"] and tid in state["tasks"][run_id] and note:
+        state["tasks"][run_id][tid].setdefault("notes", []).append(note)
+        save()
     out({"ok": True, "result": {}})
 
 err("bad_request", "unknown orchestration subcommand: " + sub)

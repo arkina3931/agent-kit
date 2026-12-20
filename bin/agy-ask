@@ -23,12 +23,13 @@
 #   --copy            文案模式：改界面 / 产品文案与交互，不评架构
 #   --plan            方案模式（默认）：架构、数据模型、整体改法
 #   --risk            风险模式：按触发条件、后果和证据列风险
+#   --include <path>  仅挂载目录内获准的子路径（可重复；不传时挂载目录但自动屏蔽常见凭据文件）
 #   --model <id>      默认取 models.env 对应 Gemini 槽位（agy models 看全部）
 #   --effort <level>  默认取对应槽位；合法档位见 models.env 的 AK_EFFORT_LEVELS
-#   --resume <id>     续上一次的 conversation_id
+#   --resume <id>     续上一次的 conversation_id（按项目隔离会话存储）
 #   --timeout <sec>   默认 1800
 #   --bg              后台跑，立刻返回追踪 ID；完成后写 done 标记
-#   --status <run>    查看后台 run 状态
+#   --status <run>    查看后台 run 状态（核对进程活性）
 #   --raw             只打印回复正文
 #   -h, --help
 #
@@ -47,6 +48,7 @@ TIMEOUT=1800
 MODEL_OVERRIDE=""
 EFFORT_OVERRIDE=""
 STATUS_RUN=""
+INCLUDES=()
 
 die() { printf 'agy-ask: %s\n' "$*" >&2; exit 1; }
 
@@ -59,6 +61,7 @@ while [ $# -gt 0 ]; do
     --risk) MODE="risk"; shift ;;
     --recon) MODE="recon"; shift ;;
     --census) MODE="census"; shift ;;
+    --include) [ $# -ge 2 ] || die "--include 需要参数"; INCLUDES+=("$2"); shift 2 ;;
     --model) [ $# -ge 2 ] || die "--model 需要参数"; MODEL_OVERRIDE="$2"; shift 2 ;;
     --effort) [ $# -ge 2 ] || die "--effort 需要参数"; EFFORT_OVERRIDE="$2"; shift 2 ;;
     --resume) [ $# -ge 2 ] || die "--resume 需要参数"; RESUME="$2"; shift 2 ;;
@@ -77,14 +80,38 @@ chmod 700 "$STATE" 2>/dev/null || true
 
 if [ -n "$STATUS_RUN" ]; then
   case "$STATUS_RUN" in */*|.*) die "--status 的 run 不合法" ;; esac
+  . "$KIT/lib.sh"
   if [ -f "$STATE/done-$STATUS_RUN.json" ]; then
     cat -- "$STATE/done-$STATUS_RUN.json"
     rc="$(jq -r '.rc // 2' "$STATE/done-$STATUS_RUN.json" 2>/dev/null || echo 2)"
     [ "${rc:-2}" -eq 0 ] && exit 0 || exit 2
   fi
+  if [ -f "$STATE/meta-$STATUS_RUN.json" ]; then
+    m_pid="$(jq -r '.pid // empty' "$STATE/meta-$STATUS_RUN.json" 2>/dev/null || true)"
+    m_host="$(jq -r '.host // empty' "$STATE/meta-$STATUS_RUN.json" 2>/dev/null || true)"
+    ak_pid_alive "$m_pid" "$m_host"
+    alive_rc=$?
+    if [ "$alive_rc" -eq 0 ]; then
+      jq -nc --arg run "$STATUS_RUN" --arg log "$STATE/$STATUS_RUN.log" \
+        --arg pid "$m_pid" --arg host "$m_host" \
+        '{state:"running", alive:true, runId:$run, pid:($pid|tonumber), host:$host, log:$log}'
+      exit 0
+    elif [ "$alive_rc" -eq 1 ]; then
+      jq -nc --arg run "$STATUS_RUN" --arg log "$STATE/$STATUS_RUN.log" \
+        --arg pid "$m_pid" --arg host "$m_host" \
+        '{state:"orphaned", alive:false, runId:$run, pid:($pid|tonumber), host:$host, log:$log, error:"进程已退出但未写入完成记录"}'
+      exit 2
+    else
+      jq -nc --arg run "$STATUS_RUN" --arg log "$STATE/$STATUS_RUN.log" \
+        --arg host "$m_host" \
+        '{state:"unknown", alive:null, runId:$run, host:$host, log:$log, error:"无法核实进程活性"}'
+      exit 2
+    fi
+  fi
   if ls "$STATE/$STATUS_RUN".* >/dev/null 2>&1; then
-    printf '{"state":"running","runId":"%s","log":"%s"}\n' "$STATUS_RUN" "$STATE/$STATUS_RUN.log"
-    exit 0
+    jq -nc --arg run "$STATUS_RUN" --arg log "$STATE/$STATUS_RUN.log" \
+      '{state:"unknown", alive:null, runId:$run, log:$log, error:"仅有旧日志无进程元数据，无法核实活性"}'
+    exit 2
   fi
   die "找不到 run：$STATUS_RUN"
 fi
@@ -107,9 +134,26 @@ FULL_MODEL="$(ak_gemini_id "$MODEL" "$EFFORT")"
 DIR="$1"
 TASK="$2"
 [ -d "$DIR" ] || die "目录不存在：$DIR"
-DIR="$(cd "$DIR" && pwd)"
+DIR="$(cd "$DIR" && pwd -P)"
 case "$TIMEOUT" in ''|*[!0-9]*) die "--timeout 必须是整数秒" ;; esac
 [ "$TIMEOUT" -ge 1 ] || die "--timeout 至少 1 秒"
+
+# 校验 --include 路径全部位于 DIR 内且不越界
+RESOLVED_INCLUDES=()
+if [ "${#INCLUDES[@]}" -gt 0 ]; then
+  for inc in "${INCLUDES[@]}"; do
+    case "$inc" in
+      ''|/*|..|../*|*/..|*/../*) die "--include 必须是目标目录内的相对路径：$inc" ;;
+    esac
+    inc_abs="$DIR/$inc"
+    [ -e "$inc_abs" ] || die "--include 路径不存在：$inc_abs"
+    inc_real="$(readlink -f "$inc_abs" 2>/dev/null || true)"
+    case "$inc_real" in
+      "$DIR"|"$DIR"/*) RESOLVED_INCLUDES+=("$inc_real") ;;
+      *) die "--include 解析越出目标目录：$inc -> $inc_real" ;;
+    esac
+  done
+fi
 
 command -v agy >/dev/null 2>&1 || die "找不到 agy。确认 Google Antigravity CLI 已登录并在 PATH 里"
 AGY_BIN="$(command -v agy)"
@@ -118,14 +162,18 @@ command -v jq >/dev/null 2>&1 || die "找不到 jq"
 
 run_id="$(date +%Y%m%d-%H%M%S)-${MODE}-$$-${RANDOM}"
 log="$STATE/$run_id.log"
+meta_file="$STATE/meta-$run_id.json"
 done_file="$STATE/done-$run_id.json"
+HOST="$(hostname 2>/dev/null || printf host)"
 MINTMP="$(mktemp -d "${TMPDIR:-/tmp}/agent-kit-agy.XXXXXX")" || die "建不了会话临时目录"
 chmod 700 "$MINTMP"
 
-# --resume 需要上一轮会话；只把 agy-ask 自己的会话存储放进沙箱，不挂宿主其他历史。
-AGY_STORE="$STATE/agy-store"
+# 按项目物理根隔离会话历史存储，避免不同项目的历史混入同一沙箱。
+PROJ_ID="$(ak_worktree_root "$DIR" 2>/dev/null || printf '%s' "$DIR")"
+PROJ_KEY="$(printf '%s' "$PROJ_ID" | sha1sum | cut -c1-12)"
+AGY_STORE="$STATE/projects/$PROJ_KEY/agy-store"
 mkdir -p "$AGY_STORE/conversations" 2>/dev/null || true
-chmod 700 "$AGY_STORE" "$AGY_STORE/conversations" 2>/dev/null || true
+chmod 700 "$STATE/projects" "$STATE/projects/$PROJ_KEY" "$AGY_STORE" "$AGY_STORE/conversations" 2>/dev/null || true
 [ -e "$AGY_STORE/conversation_summaries.db" ] || { ( umask 077; : >"$AGY_STORE/conversation_summaries.db" ) 2>/dev/null || true; }
 [ -e "$AGY_STORE/history.jsonl" ] || { ( umask 077; : >"$AGY_STORE/history.jsonl" ) 2>/dev/null || true; }
 
@@ -227,13 +275,23 @@ $TASK"
 esac
 
 # 规则改成仓库级注入后，没跑过 project-init 的目录里 AGY 读不到 GEMINI.md。
-# 只读顾问态仍要守模式 A 的纪律，这里把那份规则补到 prompt 前面。
+# 只读顾问态只补当前顾问模式（模式 A）的缺失约束，绝不把模式 B 前端施工规则混进来。
 if [ ! -f "$DIR/GEMINI.md" ] && [ -f "$KIT/rules/GEMINI.md" ]; then
-  PROMPT="$(cat "$KIT/rules/GEMINI.md")
+  ADVISOR_RULE="$(awk '
+    /<!-- advisor-policy:start -->/ { f = 1; next }
+    /<!-- advisor-policy:end -->/ { f = 0; next }
+    f
+  ' "$KIT/rules/GEMINI.md")"
+  if [ -z "$ADVISOR_RULE" ]; then
+    ADVISOR_RULE="$(awk '/^## 模式 B/{exit} {print}' "$KIT/rules/GEMINI.md")"
+  fi
+  if [ -n "$ADVISOR_RULE" ]; then
+    PROMPT="$ADVISOR_RULE
 
 ---
 
 $PROMPT"
+  fi
 fi
 
 # ---- 本次会话的沙箱 HOME ---------------------------------------------------
@@ -248,7 +306,9 @@ mkdir -p "$SANDBOX_HOME/.gemini/antigravity-cli/cache" \
          "$MINTMP/tmp"
 : >"$SANDBOX_HOME/.gemini/antigravity-cli/conversation_summaries.db"
 : >"$SANDBOX_HOME/.gemini/antigravity-cli/history.jsonl"
+: >"$MINTMP/empty"
 chmod 700 "$SANDBOX_HOME" "$MINTMP/tmp"
+chmod 400 "$MINTMP/empty"
 
 if [ -d "$HOME/.gemini/antigravity-cli" ]; then
   for f in antigravity-oauth-token antigravity-oauth-token-unified \
@@ -290,7 +350,25 @@ sandbox_args() {
   printf '%s\n' --bind "$AGY_STORE/conversations" /sandbox/home/.gemini/antigravity-cli/conversations
   printf '%s\n' --bind "$AGY_STORE/conversation_summaries.db" /sandbox/home/.gemini/antigravity-cli/conversation_summaries.db
   printf '%s\n' --bind "$AGY_STORE/history.jsonl" /sandbox/home/.gemini/antigravity-cli/history.jsonl
-  printf '%s\n' --ro-bind "$DIR" "$DIR"
+  # 按最小需要挂载项目输入：
+  #   - 显式给 --include 时，仅挂载获准子路径（其余位置不可见）；
+  #   - 未给 --include 时，只读挂载 DIR，并自动用 /dev/null 遮蔽常见凭据文件（.env / *.pem / *.key 等）。
+  if [ "${#RESOLVED_INCLUDES[@]}" -gt 0 ]; then
+    printf '%s\n' --tmpfs "$DIR"
+    local inc_p
+    for inc_p in "${RESOLVED_INCLUDES[@]}"; do
+      printf '%s\n' --ro-bind "$inc_p" "$inc_p"
+    done
+  else
+    printf '%s\n' --ro-bind "$DIR" "$DIR"
+    local sf rel_sf
+    while IFS= read -r -d '' sf; do
+      rel_sf="${sf#"$DIR"/}"
+      if ak_is_secret_path "$rel_sf"; then
+        printf '%s\n' --ro-bind "$MINTMP/empty" "$sf"
+      fi
+    done < <(find "$DIR" -maxdepth 4 -not -path '*/.git/*' -not -path '*/node_modules/*' -type f -print0 2>/dev/null)
+  fi
   printf '%s\n' --chdir "$DIR"
   printf '%s\n' --clearenv
   printf '%s\n' --setenv HOME /sandbox/home
@@ -385,6 +463,15 @@ run_once() {
   return 0
 }
 
+write_meta() {
+  local pid="$1"
+  ( umask 077; jq -nc --arg run "$run_id" --arg dir "$DIR" --arg proj "$PROJ_ID" \
+    --arg mode "$MODE" --arg model "$FULL_MODEL" --argjson pid "$pid" \
+    --arg host "$HOST" --arg ts "$(date -Is)" \
+    '{runId:$run, dir:$dir, project:$proj, mode:$mode, model:$model, pid:$pid, host:$host, startedAt:$ts}' \
+    >"$meta_file" ) 2>/dev/null || true
+}
+
 write_done() {
   local rc="$1"
   ( umask 077; jq -nc --arg run "$run_id" --argjson rc "$rc" --arg ts "$(date -Is)" \
@@ -396,12 +483,14 @@ if [ "$BG" -eq 1 ]; then
     exec >/dev/null 2>&1
     trap - EXIT
     trap 'rm -rf "$MINTMP"' EXIT
+    write_meta "$BASHPID"
     run_once
     rc=$?
     write_done "$rc"
     exit "$rc"
   ) &
   bg_pid=$!
+  write_meta "$bg_pid"
   trap - EXIT
   printf '已受理（后台）：run=%s pid=%s\n' "$run_id" "$bg_pid"
   printf '日志：%s\n' "$log"
@@ -410,6 +499,7 @@ if [ "$BG" -eq 1 ]; then
 fi
 
 trap 'rm -rf "$MINTMP"' EXIT
+write_meta "$$"
 run_once
 rc=$?
 write_done "$rc"

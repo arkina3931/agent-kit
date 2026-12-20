@@ -2,11 +2,14 @@
 # orca-fanout — 一次把一条需求拆成一组 Task，按依赖建好 DAG，再按空位起 worker。
 #
 # 分三步，彼此独立：
-#   1. 解析 / 校验 / 排层 / 查写集冲突：全部在本地完成，--dry-run 不碰 Orca、不写文件。
-#   2. 建图（可 --create-only）：按计划摘要复用同一个 Run/Task；spec 在 task-create 前
-#      生成唯一最终版本并记录摘要，重复执行不重复建 Task。
-#   3. 推进一次（默认）：查询 ready / 活跃 / 上游完成，按并发上限补派；不等待下游层。
-#      每次唤醒推进一次，未派出的节点列为 pending，等下一次唤醒。
+#   1. 解析 / 校验 / 排层 / 规范化写集并查冲突（含软链越界与别名）：全部在本地完成，
+#      --dry-run 不碰 Orca、不写文件。
+#   2. 建图（可 --create-only）：按计划摘要复用同一个 Run/Task；建图前写意图，丢回执时
+#      按唯一匹配对账认领，无法唯一认领则停下待对账、绝不重复建图。
+#   3. 推进一次（默认）：按项目+Run 持并发锁，严格校验响应结构，区分进程活性与任务终态，
+#      核对上游依赖条件（默认 accepted 需独立验收通过；支持 :reported 与 :approved）及
+#      上游只读产物可读性，按并发上限补派；分类输出已完成、待核验、失败、等待资源、
+#      等待依赖与已放行集合。
 #
 # 计划文件（受支持字段之外的键一律拒绝；只声明数据，不携带任意执行命令）：
 #
@@ -18,8 +21,8 @@
 #   title = "结算接口"
 #   slot = "worker"                    # worker | hard | frontend
 #   spec = "backend.md"                # 相对计划文件所在目录，不能越界
-#   deps = []                          # 可选：依赖的 Task 名
-#   writes = ["api/", "db/"]           # 可选：写集，用于并发冲突预检
+#   deps = []                          # 可选：["up"]（默认 :accepted），或 ["up:reported"] / ["up:approved"]
+#   writes = ["api/", "db/"]           # 并发任务必填：写集，自动规范化并做冲突/软链预检
 #
 #   [task.frontend]
 #   title = "结算页 UI"
@@ -33,15 +36,16 @@
 #   orca-fanout --example
 #
 # 选项：
-#   --dry-run            只在本地解析并展示计划（零写入、不要求 Orca）
-#   --create-only        只建（或复用）Run + Task，不起 worker
-#   --max-concurrent <n> 同时最多几个活跃 worker，默认 3
-#   --run <id>           在指定 Run 里建图（与已有计划摘要绑定的 Run 不一致时拒绝）
-#   --json               输出结构化结果
-#   --example            打印模板后退出
+#   --dry-run                 只在本地解析并展示计划（零写入、不要求 Orca）
+#   --create-only             只建（或复用）Run + Task，不起 worker
+#   --max-concurrent <n>      同时最多几个活跃 worker，默认 3
+#   --run <id>                在指定 Run 里建图（与已有计划摘要绑定的 Run 不一致时拒绝）
+#   --allow-unscoped-parallel 允许无依赖并发任务省略 writes（默认拒绝，防隐式写冲突）
+#   --json                    输出结构化结果
+#   --example                 打印模板后退出
 #   -h, --help
 #
-# 退出码：0 正常（含仍有 pending 等待下次唤醒）；1 参数/计划错误；2 Orca 调用/查询失败；
+# 退出码：0 正常（含仍有 pending 等待下次唤醒）；1 参数/计划错误；2 Orca 调用/查询/协议失败或待对账；
 #         3 有 worker 启动失败或状态不确定，需要先对账。
 
 set -uo pipefail
@@ -50,6 +54,7 @@ shopt -s nullglob
 KIT="${AGENT_KIT:-$HOME/.agent-kit}"
 STATE="$KIT/state/orca"
 AK_PROG="orca-fanout"
+RETENTION_DAYS="${AK_ORCA_LOG_RETENTION_DAYS:-14}"
 
 die() { printf 'orca-fanout: %s\n' "$*" >&2; exit 1; }
 fail2() { printf 'orca-fanout: %s\n' "$*" >&2; exit 2; }
@@ -57,6 +62,7 @@ usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
 
 DRY=0
 CREATE_ONLY=0
+ALLOW_UNSCOPED_PARALLEL=0
 MAX_CONCURRENT=3
 RUN_OVERRIDE=""
 JSON_OUT=0
@@ -67,6 +73,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY=1; shift ;;
     --create-only) CREATE_ONLY=1; shift ;;
+    --allow-unscoped-parallel) ALLOW_UNSCOPED_PARALLEL=1; shift ;;
     --max-concurrent) [ $# -ge 2 ] || die "--max-concurrent 需要参数"; MAX_CONCURRENT="$2"; shift 2 ;;
     --run) [ $# -ge 2 ] || die "--run 需要参数"; RUN_OVERRIDE="$2"; shift 2 ;;
     --example) EXAMPLE=1; shift ;;
@@ -108,7 +115,12 @@ PLAN_DIR="$(cd "$(dirname "$PLAN")" && pwd -P)"
 PLAN_REAL="$PLAN_DIR/$(basename "$PLAN")"
 [ -f "$PLAN_REAL" ] || die "计划文件不存在：$PLAN_REAL"
 
+command -v jq >/dev/null 2>&1 || die "找不到 jq"
+command -v python3 >/dev/null 2>&1 || die "找不到 python3"
+
 . "$KIT/lib.sh"
+
+PROJECT_ROOT="$(ak_worktree_root "$PLAN_DIR" 2>/dev/null || ak_worktree_root "$(pwd)" 2>/dev/null || printf '%s' "$PLAN_DIR")"
 
 # ---- 极简 TOML 风格解析器（拒绝未知字段、重复段、未闭合引号/数组） ---------
 parse_plan() {
@@ -218,8 +230,7 @@ US=$'\x1f'
 PARSED="$(parse_plan "$PLAN_REAL")" || die "解析计划文件失败：$PLAN_REAL"
 OBJECTIVE=""; BASE_BRANCH=""
 declare -a ORDER=()
-declare -A TITLE_OF SLOT_OF SPEC_OF DEPS_JSON WRITES_JSON SPEC_PATH
-OBJECTIVE=""; BASE_BRANCH=""
+declare -A TITLE_OF SLOT_OF SPEC_OF DEPS_JSON WRITES_JSON WRITES_NORM_JSON SPEC_PATH
 while IFS="$US" read -r tag a b rest; do
   [ "$tag" = "RUN" ] || continue
   OBJECTIVE="$a"; BASE_BRANCH="$b"
@@ -236,7 +247,7 @@ while IFS="$US" read -r tag tname ttitle tslot tspec tdeps twrites; do
 done <<<"$PARSED"
 [ "${#ORDER[@]}" -gt 0 ] || die "计划里没有 [task.*] 段：$PLAN_REAL"
 
-# ---- 本地校验：字段、槽位、spec、依赖、写集 --------------------------------
+# ---- 本地校验：字段、槽位、spec、依赖（含条件）、规范化写集与软链预检 ----
 declare -A SEEN=()
 for t in "${ORDER[@]}"; do
   [ -z "${SEEN[$t]:-}" ] || die "重复的 task 名：$t"
@@ -261,35 +272,94 @@ for t in "${ORDER[@]}"; do
     *) die "task.$t 的 spec 越界（必须位于计划目录 $PLAN_DIR 内）：$spec_candidate" ;;
   esac
   SPEC_PATH["$t"]="$spec_real"
-  # 实现类槽位的 spec 必须带填好的「判定：」行
   ak_has_verdict "$(cat "$spec_real")" || die "task.$t 的 spec 缺填好的「判定：」一行：$spec_real
 $AK_VERDICT_HINT"
-  # deps / writes 必须是字符串数组
+
   djson="${DEPS_JSON[$t]}"
-  printf '%s' "$djson" | jq -e 'type=="array" and all(.[]; type=="string")' >/dev/null 2>&1 \
-    || die "task.$t 的 deps 不是合法的字符串数组：$djson（写成 [\"a\", \"b\"]）"
+  printf '%s' "$djson" | jq -e 'type=="array" and all(.[]; type=="string" and length>0)' >/dev/null 2>&1 \
+    || die "task.$t 的 deps 不是合法的非空字符串数组：$djson（写成 [\"a\"] 或 [\"a:reported\"]）"
   wjson="${WRITES_JSON[$t]}"
   printf '%s' "$wjson" | jq -e 'type=="array" and all(.[]; type=="string" and length>0)' >/dev/null 2>&1 \
     || die "task.$t 的 writes 不是合法的非空字符串数组：$wjson"
-  while IFS= read -r w; do
-    [ -n "$w" ] || continue
-    case "$w" in
-      /*|../*|*/../*|..|.) die "task.$t 的 writes 必须是仓库内相对路径：$w" ;;
-    esac
-  done < <(printf '%s' "$wjson" | jq -r '.[]')
+
+  # 规范化写集路径（./api//a.py -> api/a.py），拒绝越界、绝对路径、逃逸软链，并展开仓内软链别名
+  norm_w="$(python3 - "$PROJECT_ROOT" "$t" "$wjson" <<'PY'
+import json, os, posixpath, sys
+
+proj_root = os.path.realpath(sys.argv[1])
+tname = sys.argv[2]
+raw_list = json.loads(sys.argv[3])
+out = []
+for raw in raw_list:
+    s = raw.strip()
+    if not s or "\0" in s or s.startswith(("~", "/")):
+        sys.stderr.write(f"orca-fanout: task.{tname} 的 writes 必须是仓库内相对路径：{raw}\n")
+        sys.exit(1)
+    # 拒绝包含显式 .. 分量逃出根的路径
+    norm = posixpath.normpath(s.replace("\\", "/"))
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.rstrip("/")
+    if norm in ("", ".", "..") or norm.startswith("../"):
+        sys.stderr.write(f"orca-fanout: task.{tname} 的 writes 越界或指向整仓根：{raw}\n")
+        sys.exit(1)
+    # 校验仓库内软链：越出项目根目录直接拒绝；仓内软链别名解析到规范路径参与冲突比较
+    joined = os.path.join(proj_root, norm)
+    # 逐级检查已存在的软链是否越出 proj_root
+    cur = proj_root
+    for part in norm.split("/"):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            real_c = os.path.realpath(cur)
+            if not (real_c == proj_root or real_c.startswith(proj_root + os.sep)):
+                sys.stderr.write(f"orca-fanout: task.{tname} 的 writes 经过越界软链：{raw} -> {real_c}\n")
+                sys.exit(1)
+    real_full = os.path.realpath(joined)
+    if not (real_full == proj_root or real_full.startswith(proj_root + os.sep)):
+        sys.stderr.write(f"orca-fanout: task.{tname} 的 writes 真实路径越出项目根：{raw} -> {real_full}\n")
+        sys.exit(1)
+    canon = os.path.relpath(real_full, proj_root).replace(os.sep, "/").rstrip("/")
+    if canon in ("", "."):
+        sys.stderr.write(f"orca-fanout: task.{tname} 的 writes 指向整个项目根目录：{raw}\n")
+        sys.exit(1)
+    out.append({"raw": raw, "norm": norm, "canon": canon})
+print(json.dumps(out, ensure_ascii=False))
+PY
+)" || exit 1
+  WRITES_NORM_JSON["$t"]="$norm_w"
 done
 
-# 依赖存在性、非自依赖，并生成按空间的依赖表
+# 解析依赖名与依赖条件（默认 accepted；支持 :accepted | :reported | :approved）
 declare -A DEPS_LIST=()
+declare -A DEPS_NAMES_JSON=()
+declare -A DEP_COND=()
 for t in "${ORDER[@]}"; do
   deps_list=""
-  while IFS= read -r d; do
-    [ -n "$d" ] || continue
+  dep_names_arr="[]"
+  while IFS= read -r raw_d; do
+    [ -n "$raw_d" ] || continue
+    case "$raw_d" in
+      *:*)
+        d="${raw_d%%:*}"
+        cond="${raw_d#*:}"
+        ;;
+      *)
+        d="$raw_d"
+        cond="accepted"
+        ;;
+    esac
+    case "$cond" in
+      accepted|reported|approved) ;;
+      *) die "task.$t 的依赖条件不合法：$raw_d（支持 accepted | reported | approved）" ;;
+    esac
     [ -n "${SEEN[$d]:-}" ] || die "task.$t 依赖的 '$d' 不在本计划里"
     [ "$d" != "$t" ] || die "task.$t 不能依赖自己"
     deps_list="$deps_list $d"
+    DEP_COND["$t:$d"]="$cond"
+    dep_names_arr="$(jq -c --arg n "$d" '. + [$n]' <<<"$dep_names_arr")"
   done < <(printf '%s' "${DEPS_JSON[$t]}" | jq -r '.[]')
   DEPS_LIST["$t"]="${deps_list# }"
+  DEPS_NAMES_JSON["$t"]="$dep_names_arr"
 done
 
 # 拓扑分层（同层可并行，层间串行）
@@ -329,25 +399,49 @@ depends_on() { # <a> <b>：a 是否（传递）依赖 b
   done
   return 1
 }
-writes_overlap() { # <a_json> <b_json>
-  local aj="$1" bj="$2" a b na nb
-  while IFS= read -r a; do
-    [ -n "$a" ] || continue
-    na="${a%/}"
-    while IFS= read -r b; do
-      [ -n "$b" ] || continue
-      nb="${b%/}"
-      if [ "$na" = "$nb" ] || [[ "$na" == "$nb/"* ]] || [[ "$nb" == "$na/"* ]]; then return 0; fi
-    done < <(printf '%s' "$bj" | jq -r '.[]')
-  done < <(printf '%s' "$aj" | jq -r '.[]')
-  return 1
+
+writes_overlap() { # <norm_a_json> <norm_b_json>
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+
+la = json.loads(sys.argv[1])
+lb = json.loads(sys.argv[2])
+
+def paths_of(items):
+    ps = []
+    for it in items:
+        ps.append(it["norm"])
+        if it["canon"] != it["norm"]:
+            ps.append(it["canon"])
+    return ps
+
+def overlap(a, b):
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+pa = paths_of(la)
+pb = paths_of(lb)
+for a in pa:
+    for b in pb:
+        if overlap(a, b):
+            sys.exit(0)
+sys.exit(1)
+PY
 }
+
 for ((i = 0; i < ${#ORDER[@]}; i++)); do
   for ((j = i + 1; j < ${#ORDER[@]}; j++)); do
     ti="${ORDER[$i]}"; tj="${ORDER[$j]}"
     if depends_on "$ti" "$tj" || depends_on "$tj" "$ti"; then continue; fi
-    if writes_overlap "${WRITES_JSON[$ti]}" "${WRITES_JSON[$tj]}"; then
-      die "task.$ti 与 task.$tj 无先后依赖但写集冲突（会并发写同一路径）：${WRITES_JSON[$ti]} vs ${WRITES_JSON[$tj]}"
+    len_i="$(jq 'length' <<<"${WRITES_NORM_JSON[$ti]}")"
+    len_j="$(jq 'length' <<<"${WRITES_NORM_JSON[$tj]}")"
+    if [ "$len_i" -eq 0 ] || [ "$len_j" -eq 0 ]; then
+      if [ "$ALLOW_UNSCOPED_PARALLEL" -ne 1 ]; then
+        die "task.$ti 与 task.$tj 无先后依赖但至少一方省略了 writes（${WRITES_JSON[$ti]} vs ${WRITES_JSON[$tj]}），不能假定可安全并行；请声明互不重叠的 writes、加 deps 串行，或显式 --allow-unscoped-parallel"
+      fi
+      continue
+    fi
+    if writes_overlap "${WRITES_NORM_JSON[$ti]}" "${WRITES_NORM_JSON[$tj]}"; then
+      die "task.$ti 与 task.$tj 无先后依赖但规范化写集冲突（会并发写同一路径）：${WRITES_JSON[$ti]} vs ${WRITES_JSON[$tj]}"
     fi
   done
 done
@@ -359,8 +453,10 @@ PLAN_KEY="$(
     printf 'plan\t%s\t%s\n' "$PLAN_REAL" "$plan_file_sha"
     printf 'run\t%s\t%s\n' "$OBJECTIVE" "$BASE_BRANCH"
     for t in "${ORDER[@]}"; do
-      printf 'task\t%s\t%s\t%s\t%s\t%s\n' "$t" "${TITLE_OF[$t]}" "${SLOT_OF[$t]}" \
-        "$(sha256sum "${SPEC_PATH[$t]}" | cut -d' ' -f1)" "$(printf '%s' "${DEPS_JSON[$t]}" | jq -cS .)"
+      printf 'task\t%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "${TITLE_OF[$t]}" "${SLOT_OF[$t]}" \
+        "$(sha256sum "${SPEC_PATH[$t]}" | cut -d' ' -f1)" \
+        "$(printf '%s' "${DEPS_JSON[$t]}" | jq -cS .)" \
+        "$(printf '%s' "${WRITES_NORM_JSON[$t]}" | jq -cS '[.[].canon]')"
     done
   } | sha256sum | cut -d' ' -f1
 )"
@@ -375,8 +471,8 @@ if [ "$DRY" -eq 1 ]; then
       printf '\n第 %s 层：\n' "$l"
       for t in "${ORDER[@]}"; do
         [ "${LAYER[$t]}" -eq "$l" ] || continue
-        printf '  %-18s slot=%-8s deps=%-20s writes=%-18s spec=%s\n' \
-          "$t" "${SLOT_OF[$t]}" "${DEPS_LIST[$t]:-[]}" "${WRITES_JSON[$t]}" "${SPEC_PATH[$t]}"
+        printf '  %-18s slot=%-8s deps=%-24s writes=%-18s spec=%s\n' \
+          "$t" "${SLOT_OF[$t]}" "${DEPS_JSON[$t]}" "${WRITES_JSON[$t]}" "${SPEC_PATH[$t]}"
       done
     done
     printf '\n共 %s 个 Task，最大并发 %s；未创建 Run/Task，未写任何状态。\n' "${#ORDER[@]}" "$MAX_CONCURRENT"
@@ -386,8 +482,9 @@ if [ "$DRY" -eq 1 ]; then
     for t in "${ORDER[@]}"; do
       tasks_json+="$(jq -nc --arg name "$t" --arg title "${TITLE_OF[$t]}" --arg slot "${SLOT_OF[$t]}" \
         --argjson layer "${LAYER[$t]}" --arg deps "${DEPS_JSON[$t]}" --arg writes "${WRITES_JSON[$t]}" \
-        --arg spec "${SPEC_PATH[$t]}" \
-        '{name:$name,title:$title,slot:$slot,layer:$layer,deps:($deps|fromjson),writes:($writes|fromjson),spec:$spec}')"$'\n'
+        --argjson writesNorm "${WRITES_NORM_JSON[$t]}" --arg spec "${SPEC_PATH[$t]}" \
+        '{name:$name,title:$title,slot:$slot,layer:$layer,deps:($deps|fromjson),
+          writes:($writes|fromjson),writesNormalized:[$writesNorm[].canon],spec:$spec}')"$'\n'
     done
     jq -n --arg plan "$PLAN_REAL" --arg key "$PLAN_KEY" --arg objective "$OBJECTIVE" \
       --arg base "$BASE_BRANCH" --argjson max "$MAX_CONCURRENT" \
@@ -401,21 +498,24 @@ fi
 # ---- 进入 Orca 前：配置与可达性 --------------------------------------------
 ak_load_models
 ORCA="$(ak_orca_bin)" || die "找不到 orca / orca-ide。这是 Orca 会话内的工具，外部终端请用 codex-worker。"
-command -v jq >/dev/null 2>&1 || die "找不到 jq"
 ak_orca_ready || fail2 "Orca runtime 不可达。先启动 Orca。"
 
 orca_json() { timeout 120 "$ORCA" "$@" --environment local --json 2>&1; }
 
+# 只有同时具备明确终态 AND 明确退出证据（liveness=exited）的 worker 才不算活跃；
+# 活性缺失、live、unverifiable、lost 或非终态均按占用并发槽处理，防止超额派发。
 is_active_worker_jq='
   (.state // "") as $s |
-  ((["succeeded","failed","closed","cancelled","canceled","stopped","completed","abandoned"] | index($s)) == null)
-  and ((.liveness // "") != "exited")
+  (.liveness // "") as $l |
+  (((["succeeded","failed","closed","cancelled","canceled","stopped","completed","abandoned"] | index($s)) != null)
+   and ($l == "exited")) | not
 '
 
-mkdir -p "$STATE" 2>/dev/null || fail2 "建不了状态目录：$STATE"
-chmod 700 "$STATE" 2>/dev/null || true
+mkdir -p "$STATE/locks" "$STATE/tasks" "$STATE/acceptance" 2>/dev/null || fail2 "建不了状态目录：$STATE"
+chmod 700 "$STATE" "$STATE/locks" "$STATE/tasks" "$STATE/acceptance" 2>/dev/null || true
 STATE_FILE="$STATE/fanout-${PLAN_KEY}.json"
 LOCK_FILE="$STATE/fanout-${PLAN_KEY}.lock"
+PENDING_RUN_FILE="$STATE/pending-run-${PLAN_KEY}.json"
 exec 9>>"$LOCK_FILE" || fail2 "打不开状态锁：$LOCK_FILE"
 flock 9 || fail2 "拿不到 fanout 状态锁"
 
@@ -426,10 +526,9 @@ log_line() { [ -n "$LOG" ] && printf '%s\n' "$*" >>"$LOG" 2>/dev/null || true; }
 init_log() {
   [ -n "$LOG" ] && return 0
   LOG="$STATE/fanout-${PLAN_KEY:0:12}-$(date +%Y%m%d-%H%M%S)-$$-${RANDOM}.log"
-  ( umask 077; printf '## orca-fanout plan=%s key=%s\n' "$PLAN_REAL" "$PLAN_KEY" >"$LOG" ) 2>/dev/null || true
+  ( umask 077; printf '## orca-fanout project=%s plan=%s key=%s\n' "$PROJECT_ROOT" "$PLAN_REAL" "$PLAN_KEY" >"$LOG" ) 2>/dev/null || true
 }
 
-# 写任务记录：orca-worker --task 会核对 Run 与 spec 摘要
 write_task_record() {
   local task_id="$1" name="$2" spec_sha="$3" title="$4" run_id="$5"
   local dir="$STATE/tasks"
@@ -439,8 +538,9 @@ write_task_record() {
   tmp="$(mktemp "$dir/.rec.XXXXXX")" || return 1
   ( umask 077
     jq -nc --arg id "$task_id" --arg run "$run_id" --arg name "$name" --arg title "$title" \
-      --arg plan_key "$PLAN_KEY" --arg spec_sha "$spec_sha" --arg ts "$(date -Is)" \
-      '{taskId:$id, runId:$run, name:$name, title:$title, planKey:$plan_key,
+      --arg plan_key "$PLAN_KEY" --arg spec_sha "$spec_sha" --arg project "$PROJECT_ROOT" \
+      --arg ts "$(date -Is)" \
+      '{taskId:$id, runId:$run, project:$project, name:$name, title:$title, planKey:$plan_key,
         specSha256:$spec_sha, createdAt:$ts}' >"$tmp"
   ) || { rm -f "$tmp"; return 1; }
   chmod 600 "$tmp" 2>/dev/null || true
@@ -448,8 +548,7 @@ write_task_record() {
   return 0
 }
 
-# 原子更新 fanout 状态（调用方持锁）
-state_update() { # <jq 选项与 filter...>；直接读/写 STATE_FILE
+state_update() {
   local tmp
   tmp="$(mktemp "$STATE/.fanout-state.XXXXXX")" || return 1
   if [ -s "$STATE_FILE" ]; then
@@ -462,14 +561,15 @@ state_update() { # <jq 选项与 filter...>；直接读/写 STATE_FILE
   return 0
 }
 
-task_spec_text() { # <name>：唯一最终 spec 文本（与建 Task 时同一算法）
-  local t="$1" role="worker" raw
+task_spec_text() { # <name>：唯一最终 spec 文本（带入计划声明的 writes 边界）
+  local t="$1" role="worker" raw writes_csv=""
   [ "${SLOT_OF[$t]}" = "frontend" ] && role="frontend"
   raw="$(cat "${SPEC_PATH[$t]}")"
-  ak_worker_spec "$raw" "$role"
+  writes_csv="$(jq -r '[.[].norm] | join(", ")' <<<"${WRITES_NORM_JSON[$t]}")"
+  ak_worker_spec "$raw" "$role" "$writes_csv"
 }
 
-# ---- 建图（或按计划摘要恢复原图） ------------------------------------------
+# ---- 建图（含写前意图 + 丢回执对账，绝不重复建 Run/Task） ------------------
 CREATED=0
 REUSED=0
 build_or_reuse_graph() {
@@ -488,24 +588,22 @@ build_or_reuse_graph() {
     local src_rc=$?
     if [ "$src_rc" -eq 0 ] && printf '%s' "$show_run" | jq -e '.ok == true' >/dev/null 2>&1; then
       RUN="$state_run"; RUN_SOURCE="按计划摘要恢复"
-      # 核对 Task ID 是否都还在这个 Run 里
       local tl
       tl="$(orca_json orchestration task-list --run "$RUN")"
-      if [ $? -ne 0 ] || ! printf '%s' "$tl" | jq -e '.ok == true' >/dev/null 2>&1; then
-        fail2 "读不到 Run $RUN 的 Task 列表：$(ak_orca_error "$tl")"
+      if [ $? -ne 0 ] || ! ak_orca_check_list_response "$tl" "tasks"; then
+        fail2 "读不到 Run $RUN 的合法 Task 列表：$(ak_orca_error "$tl")"
       fi
       local t tid missing=""
       for t in "${ORDER[@]}"; do
         tid="$(jq -r --arg n "$t" '.tasks[$n].taskId // empty' "$STATE_FILE")"
         [ -n "$tid" ] || continue
-        printf '%s' "$tl" | jq -e --arg id "$tid" '[.result.tasks[]? | select((.id // .taskId // "") == $id)] | length > 0' >/dev/null 2>&1 \
+        printf '%s' "$tl" | jq -e --arg id "$tid" '[.result.tasks[] | select((.id // .taskId // "") == $id)] | length > 0' >/dev/null 2>&1 \
           || missing="$missing $t($tid)"
       done
       [ -z "$missing" ] || fail2 "原图不完整，以下已登记 Task 在 Run $RUN 中找不到：$missing。不重复建图，先人工对账"
       REUSED=1
       run_ready=1
     fi
-    # 只有 Orca 明确说 run_not_found 才清旧图；查询失败说明状态未知，不能据此新建
     if [ "$run_ready" -eq 0 ]; then
       err_code="$(printf '%s' "$show_run" | jq -r '.error.code // empty' 2>/dev/null)"
       if [ "$err_code" = "run_not_found" ]; then
@@ -527,28 +625,51 @@ build_or_reuse_graph() {
     fi
     RUN="$RUN_OVERRIDE"; RUN_SOURCE="--run"
   else
-    local rr
     [ -n "$OBJECTIVE" ] || OBJECTIVE="fanout $(basename "$PLAN_REAL")"
-    rr="$(orca_json orchestration run-create --objective "$OBJECTIVE")"
-    if [ $? -ne 0 ] || ! printf '%s' "$rr" | jq -e '.ok == true' >/dev/null 2>&1; then
-      fail2 "建 Run 失败：$(ak_orca_error "$rr")"
+    # 若上次 run-create 曾写下意图但丢了回执，先查 run-list 对账认领，避免重复建 Run
+    if [ -s "$PENDING_RUN_FILE" ]; then
+      local rl want_obj matches n_m
+      want_obj="$(jq -r '.objective // empty' "$PENDING_RUN_FILE" 2>/dev/null)"
+      rl="$(orca_json orchestration run-list --limit 100)"
+      if [ $? -ne 0 ] || ! ak_orca_check_list_response "$rl" "runs"; then
+        fail2 "上次建 Run 回执丢失，当前又无法查 run-list 对账；拒绝重复新建：$(ak_orca_error "$rl")"
+      fi
+      matches="$(printf '%s' "$rl" | jq -c --arg o "$want_obj" '[.result.runs[] | select((.objective // .title // "") == $o)]')"
+      n_m="$(printf '%s' "$matches" | jq 'length')"
+      if [ "$n_m" -eq 1 ]; then
+        RUN="$(printf '%s' "$matches" | jq -r '.[0].id // .[0].runId // empty')"
+        [ -n "$RUN" ] || fail2 "对账认领 Run 缺少 id，请人工核对"
+        RUN_SOURCE="丢回执对账认领"
+        rm -f -- "$PENDING_RUN_FILE"
+      elif [ "$n_m" -gt 1 ]; then
+        fail2 "上次建 Run 回执丢失，且远端存在 $n_m 个同目标 Run，无法唯一认领；请先对账并用 --run <id> 指定"
+      fi
     fi
-    RUN="$(printf '%s' "$rr" | jq -r '.result.runId // .result.id // empty')"
-    [ -n "$RUN" ] || fail2 "建 Run 没拿到 ID：$(printf '%s' "$rr" | head -c 300)"
-    RUN_SOURCE="新建"
+    if [ -z "$RUN" ]; then
+      ( umask 077; jq -nc --arg key "$PLAN_KEY" --arg obj "$OBJECTIVE" --arg ts "$(date -Is)" \
+        '{planKey:$key, objective:$obj, attemptedAt:$ts}' >"$PENDING_RUN_FILE" ) || fail2 "写建 Run 意图失败"
+      local rr
+      rr="$(orca_json orchestration run-create --objective "$OBJECTIVE")"
+      if [ $? -ne 0 ] || ! printf '%s' "$rr" | jq -e '.ok == true' >/dev/null 2>&1; then
+        fail2 "建 Run 失败（已保留待对账意图，重试前会先对账）：$(ak_orca_error "$rr")"
+      fi
+      RUN="$(printf '%s' "$rr" | jq -r '.result.runId // .result.id // empty')"
+      [ -n "$RUN" ] || fail2 "建 Run 没拿到 ID（已保留待对账意图）：$(printf '%s' "$rr" | head -c 300)"
+      rm -f -- "$PENDING_RUN_FILE"
+      RUN_SOURCE="新建"
+    fi
   fi
 
   if [ "$run_ready" -eq 0 ]; then
-    # 初始化状态
     state_update --arg plan "$PLAN_REAL" --arg key "$PLAN_KEY" --arg run "$RUN" \
-      --arg obj "$OBJECTIVE" --arg base "$BASE_BRANCH" --arg ts "$(date -Is)" '
-      {version:1, plan:$plan, planKey:$key, runId:$run, objective:$obj,
-       baseBranch:$base, createdAt:$ts, tasks:{}}
+      --arg project "$PROJECT_ROOT" --arg obj "$OBJECTIVE" --arg base "$BASE_BRANCH" --arg ts "$(date -Is)" '
+      {version:2, plan:$plan, planKey:$key, project:$project, runId:$run, objective:$obj,
+       baseBranch:$base, createdAt:$ts, tasks:{}, pendingCreates:{}}
     ' || fail2 "初始化 fanout 状态失败：$STATE_FILE"
   fi
 
-  # 按层建 Task（恢复模式下跳过状态里已登记的）
-  local l t title slot spec_path deps_json deps_ids spec_text spec_sha spec_tmp out rc task_id
+  # 按层建 Task：调用前先写 pendingCreates 意图；若上次丢回执则查 task-list 唯一认领，无法唯一认领则保持待对账。
+  local l t title slot spec_path deps_ids spec_text spec_sha spec_tmp out rc task_id
   for ((l = 1; l <= MAX_LAYER; l++)); do
     for t in "${ORDER[@]}"; do
       [ "${LAYER[$t]}" -eq "$l" ] || continue
@@ -558,20 +679,84 @@ build_or_reuse_graph() {
       title="${TITLE_OF[$t]}"; slot="${SLOT_OF[$t]}"; spec_path="${SPEC_PATH[$t]}"
       spec_text="$(task_spec_text "$t")"
       spec_sha="$(printf '%s' "$spec_text" | sha256sum | cut -d' ' -f1)"
+
+      # 检查是否有上次未确认回执的 pendingCreates 意图 -> 先对账认领！
+      if jq -e --arg n "$t" '(.pendingCreates // {}) | has($n)' "$STATE_FILE" >/dev/null 2>&1; then
+        local tl_rec claimed_ids claim_res claim_rc
+        tl_rec="$(orca_json orchestration task-list --run "$RUN")"
+        if [ $? -ne 0 ] || ! ak_orca_check_list_response "$tl_rec" "tasks"; then
+          fail2 "task.$t 存在未确认的创建意图，且当前读不到合法 Task 列表对账；拒绝重复创建：$(ak_orca_error "$tl_rec")"
+        fi
+        claimed_ids="$(jq -c '[.tasks[]?.taskId // empty]' "$STATE_FILE")"
+        claim_res="$(python3 - "$tl_rec" "$claimed_ids" "$title" "$spec_sha" <<'PY'
+import hashlib, json, sys
+tl = json.loads(sys.argv[1])
+claimed = set(json.loads(sys.argv[2]))
+want_title = sys.argv[3]
+want_sha = sys.argv[4]
+matches = []
+for item in tl.get("result", {}).get("tasks", []):
+    tid = item.get("id") or item.get("taskId") or ""
+    if not tid or tid in claimed:
+        continue
+    if item.get("title", "") != want_title:
+        continue
+    # 若远端 task-list 带 spec，则同时核对摘要
+    sp = item.get("spec")
+    if isinstance(sp, str) and sp:
+        if hashlib.sha256(sp.encode("utf-8")).hexdigest() != want_sha and hashlib.sha256((sp.rstrip("\n") + "\n").encode("utf-8")).hexdigest() != want_sha:
+            continue
+    matches.append(tid)
+if len(matches) == 1:
+    print(matches[0])
+    sys.exit(0)
+elif len(matches) == 0:
+    sys.exit(3)
+else:
+    print(",".join(matches))
+    sys.exit(4)
+PY
+)"
+        claim_rc=$?
+        if [ "$claim_rc" -eq 0 ] && [ -n "$claim_res" ]; then
+          task_id="$claim_res"
+          log_line "task-reconcile $t claimed=$task_id"
+          write_task_record "$task_id" "$t" "$spec_sha" "$title" "$RUN" || fail2 "写 Task 记录失败：$task_id"
+          state_update --arg name "$t" --arg id "$task_id" --arg title "$title" --arg slot "$slot" \
+            --argjson layer "$l" --arg deps "${DEPS_JSON[$t]}" --arg writes "${WRITES_JSON[$t]}" \
+            --arg spec_sha "$spec_sha" --arg spec_path "$spec_path" --arg ts "$(date -Is)" '
+            .tasks[$name] = {taskId:$id, title:$title, slot:$slot, layer:$layer,
+              deps:($deps|fromjson), writes:($writes|fromjson), specSha256:$spec_sha,
+              specPath:$spec_path, dispatches:[], reconciledFromLostReceipt:true, createdAt:$ts} |
+            .pendingCreates = ((.pendingCreates // {}) | del(.[$name]))
+          ' || fail2 "更新 fanout 状态失败"
+          REUSED=1
+          continue
+        elif [ "$claim_rc" -eq 4 ]; then
+          fail2 "task.$t 存在未确认的创建意图，且远端找到多个同名未认领 Task（$claim_res），无法唯一认领；保持待对账，拒绝重复建图"
+        fi
+        # claim_rc == 3 表示远端确认无此 Task，继续走正常建 Task
+      fi
+
       spec_tmp="$(mktemp "$STATE/.spec.XXXXXX")" || fail2 "建不了 spec 临时文件"
       ( umask 077; printf '%s\n' "$spec_text" >"$spec_tmp" ) || { rm -f "$spec_tmp"; fail2 "写不了 spec 临时文件"; }
-      # 用当前状态里的 Task 映射把依赖名换成 ID
-      deps_ids="$(jq -nc --argjson names "${DEPS_JSON[$t]}" --slurpfile st "$STATE_FILE" '
+      deps_ids="$(jq -nc --argjson names "${DEPS_NAMES_JSON[$t]}" --slurpfile st "$STATE_FILE" '
         ($st[0].tasks) as $tasks |
         [ $names[] as $n | $tasks[$n].taskId // empty ]
       ' 2>/dev/null)" || { rm -f "$spec_tmp"; fail2 "计算依赖 ID 失败"; }
-      want_dep_n="$(printf '%s' "${DEPS_JSON[$t]}" | jq 'length')"
+      want_dep_n="$(printf '%s' "${DEPS_NAMES_JSON[$t]}" | jq 'length')"
       got_dep_n="$(printf '%s' "$deps_ids" | jq 'length')"
       [ "$want_dep_n" -eq "$got_dep_n" ] || { rm -f "$spec_tmp"; fail2 "task.$t 的依赖映射不完整（$got_dep_n/$want_dep_n），拒绝建 Task"; }
       local -a dep_arg=()
       if [ "$got_dep_n" -gt 0 ]; then
         dep_arg=(--deps "$deps_ids")
       fi
+
+      # 写前意图：调用 task-create 前先持久化意图，防远端已建但回执丢失导致重试重复建图
+      state_update --arg name "$t" --arg title "$title" --arg spec_sha "$spec_sha" --arg ts "$(date -Is)" '
+        .pendingCreates = ((.pendingCreates // {}) + {($name): {title:$title, specSha256:$spec_sha, attemptedAt:$ts}})
+      ' || { rm -f "$spec_tmp"; fail2 "写 Task 创建意图失败"; }
+
       out="$(orca_json orchestration task-create \
         --run "$RUN" \
         --task-title "$title" \
@@ -579,19 +764,20 @@ build_or_reuse_graph() {
         "${dep_arg[@]}")"
       rc=$?
       rm -f -- "$spec_tmp"
-      log_line "task-create $t rc=$rc $out"
+      log_line "task-create $t rc=$rc ok=$(printf '%s' "$out" | jq -r '.ok // "invalid"' 2>/dev/null || echo invalid)"
       if [ "$rc" -ne 0 ] || ! printf '%s' "$out" | jq -e '.ok == true' >/dev/null 2>&1; then
-        fail2 "建 Task \"$title\"（$t）失败：$(ak_orca_error "$out")"
+        fail2 "建 Task \"$title\"（$t）失败或回执丢失（已保留待对账意图，重跑将先对账）：$(ak_orca_error "$out")"
       fi
       task_id="$(printf '%s' "$out" | jq -r '.result.taskId // .result.id // empty')"
-      [ -n "$task_id" ] || fail2 "建 Task \"$title\"（$t）没返回 ID"
+      [ -n "$task_id" ] || fail2 "建 Task \"$title\"（$t）回执缺少 ID（已保留待对账意图，重跑将先对账）"
       write_task_record "$task_id" "$t" "$spec_sha" "$title" "$RUN" || fail2 "写 Task 记录失败：$task_id"
       state_update --arg name "$t" --arg id "$task_id" --arg title "$title" --arg slot "$slot" \
         --argjson layer "$l" --arg deps "${DEPS_JSON[$t]}" --arg writes "${WRITES_JSON[$t]}" \
         --arg spec_sha "$spec_sha" --arg spec_path "$spec_path" --arg ts "$(date -Is)" '
         .tasks[$name] = {taskId:$id, title:$title, slot:$slot, layer:$layer,
           deps:($deps|fromjson), writes:($writes|fromjson), specSha256:$spec_sha,
-          specPath:$spec_path, dispatches:[], createdAt:$ts}
+          specPath:$spec_path, dispatches:[], createdAt:$ts} |
+        .pendingCreates = ((.pendingCreates // {}) | del(.[$name]))
       ' || fail2 "更新 fanout 状态失败"
       CREATED=$((CREATED + 1))
     done
@@ -621,107 +807,282 @@ if [ "$CREATE_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-# ---- 推进一次：按空位补派，不等待 -------------------------------------------------
+# ---- 按「项目 + Run」统一加并发预留锁（防跨计划共享同一 Run 时超发） -------
+RUN_LOCK_KEY="$(printf '%s|%s' "$PROJECT_ROOT" "$RUN" | sha1sum | cut -c1-16)"
+RUN_LOCK_FILE="$STATE/locks/run-${RUN_LOCK_KEY}.lock"
+exec 8>>"$RUN_LOCK_FILE" || fail2 "打不开 Run 并发锁：$RUN_LOCK_FILE"
+flock 8 || fail2 "拿不到 Run 并发锁：$RUN_LOCK_FILE"
+
+# ---- 推进一次：严格校验响应 + 精确分类 + 验收与上游产物门禁 ----------------
 dispatched_json="[]"
 pending_capacity_json="[]"
 waiting_json="[]"
 active_json="[]"
+completed_json="[]"
+pending_verification_json="[]"
+failed_tasks_json="[]"
 failed_json="[]"
 launch_failed=0
 
 tl="$(orca_json orchestration task-list --run "$RUN")"
-if [ $? -ne 0 ] || ! printf '%s' "$tl" | jq -e '.ok == true' >/dev/null 2>&1; then
-  fail2 "读不到 Task 列表：$(ak_orca_error "$tl")"
+if [ $? -ne 0 ] || ! ak_orca_check_list_response "$tl" "tasks"; then
+  fail2 "读不到合法的 Task 列表（缺 result.tasks 数组或接口失败）：$(ak_orca_error "$tl")"
 fi
 wl="$(orca_json orchestration worker-list --run "$RUN")"
-if [ $? -ne 0 ] || ! printf '%s' "$wl" | jq -e '.ok == true' >/dev/null 2>&1; then
-  fail2 "读不到 worker 列表：$(ak_orca_error "$wl")"
+if [ $? -ne 0 ] || ! ak_orca_check_list_response "$wl" "workers"; then
+  fail2 "读不到合法的 worker 列表（缺 result.workers 数组或接口失败）：$(ak_orca_error "$wl")"
 fi
-log_line "task-list $tl"
-log_line "worker-list $wl"
+log_line "poll tasks=$(printf '%s' "$tl" | jq '.result.tasks | length') workers=$(printf '%s' "$wl" | jq '.result.workers | length')"
 
 active_count="$(printf '%s' "$wl" | jq '
-  [.result.workers[]? | select('"$is_active_worker_jq"')] | length' 2>/dev/null)"
-active_count="${active_count:-0}"
+  [.result.workers[] | select('"$is_active_worker_jq"')] | length' 2>/dev/null)" || fail2 "解析活跃 worker 数失败"
+case "$active_count" in ''|*[!0-9]*) fail2 "活跃 worker 数非法：$active_count" ;; esac
 
-# 把状态同步进输出变量/task 映射
 declare -A TASK_ID_OF=()
 for t in "${ORDER[@]}"; do
   tid="$(jq -r --arg n "$t" '.tasks[$n].taskId // empty' "$STATE_FILE")"
   TASK_ID_OF["$t"]="$tid"
 done
 
-task_status_of() { # <task_id>
+task_status_of() {
   printf '%s' "$tl" | jq -r --arg id "$1" \
-    '[.result.tasks[]? | select((.id // .taskId // "") == $id)][0].status // empty' 2>/dev/null
+    '[.result.tasks[] | select((.id // .taskId // "") == $id)][0].status // empty' 2>/dev/null
 }
 
-# 是否已有活跃 worker（Orca 记录里按 taskId 关联，兜底看本地 dispatch 记录）
+latest_dispatch_of() { # <task_id> <task_name>
+  local tid="$1" t="$2" d
+  d="$(jq -r --arg n "$t" '.tasks[$n].dispatchId // empty' "$STATE_FILE" 2>/dev/null)"
+  if [ -z "$d" ]; then
+    d="$(printf '%s' "$wl" | jq -r --arg id "$tid" \
+      '[.result.workers[] | select((.taskId // (.taskIds // [])[0] // .task_id // "") == $id) | .dispatchId // empty] | last // empty' 2>/dev/null)"
+  fi
+  printf '%s' "$d"
+}
+
 task_has_active_worker() {
   local tid="$1" t="$2"
   local by_orca
   by_orca="$(printf '%s' "$wl" | jq --arg id "$tid" '
-    [.result.workers[]? | select((.taskId // (.taskIds // [])[0] // .task_id // "") == $id) | select('"$is_active_worker_jq"')] | length' 2>/dev/null)"
+    [.result.workers[] | select((.taskId // (.taskIds // [])[0] // .task_id // "") == $id) | select('"$is_active_worker_jq"')] | length' 2>/dev/null)"
   [ "${by_orca:-0}" -gt 0 ] && return 0
-  # 本地记录的 dispatch 是否仍在活跃名单
   local d
   while IFS= read -r d; do
     [ -n "$d" ] || continue
     printf '%s' "$wl" | jq -e --arg d "$d" \
-      '[.result.workers[]? | select((.dispatchId // "") == $d) | select('"$is_active_worker_jq"')] | length > 0' >/dev/null 2>&1 && return 0
+      '[.result.workers[] | select((.dispatchId // "") == $d) | select('"$is_active_worker_jq"')] | length > 0' >/dev/null 2>&1 && return 0
   done < <(jq -r --arg n "$t" '.tasks[$n].dispatches[]? // empty' "$STATE_FILE" 2>/dev/null)
   return 1
 }
 
-deps_ready() { # <name>：所有依赖 completed 且本地验收（若有记录）通过
-  local t="$1" dep d_tid st acc
+# 校验单个上游任务的独立验收记录与产物可读性（支持 accepted / reported / approved）
+# stdout 输出：通过时输出产物 JSON 数组；失败时 stderr/stdout 输出原因并返回 1。
+check_upstream_acceptance() { # <dep_name> <dep_tid> <cond> <out_artifacts_file> <out_reason_file>
+  local dep="$1" d_tid="$2" cond="$3" art_out="$4" reason_out="$5"
+  local acc="$STATE/acceptance/$d_tid.json"
+  local cur_disp cur_spec_sha
+  cur_disp="$(latest_dispatch_of "$d_tid" "$dep")"
+  cur_spec_sha="$(jq -r --arg n "$dep" '.tasks[$n].specSha256 // empty' "$STATE_FILE" 2>/dev/null)"
+
+  python3 - "$acc" "$cond" "$RUN" "$d_tid" "$cur_disp" "$cur_spec_sha" "$art_out" "$reason_out" <<'PY'
+import hashlib, json, os, sys
+
+acc_path, cond, run_id, task_id, cur_disp, cur_spec_sha, art_out, reason_out = sys.argv[1:9]
+
+def fail(msg):
+    open(reason_out, "w", encoding="utf-8").write(msg)
+    open(art_out, "w", encoding="utf-8").write("[]\n")
+    sys.exit(1)
+
+if not os.path.isfile(acc_path):
+    fail(f"缺少上游独立验收记录（需要 {cond} 证据，文件不存在）")
+
+try:
+    rec = json.load(open(acc_path, "r", encoding="utf-8"))
+except Exception as exc:
+    fail(f"验收记录损坏：{exc}")
+
+if not isinstance(rec, dict):
+    fail("验收记录不是 JSON 对象")
+
+# 必须由独立验证器按 schemaVersion>=1 产出并绑定 Run/Task/Dispatch（拒绝无绑定裸布尔）
+if rec.get("schemaVersion", 0) < 1:
+    fail("验收记录缺少 schemaVersion/版本绑定，不能凭无绑定布尔值放行")
+if rec.get("runId") != run_id:
+    fail(f"验收记录 Run 不匹配（记录={rec.get('runId')}，当前={run_id}）")
+if rec.get("taskId") != task_id:
+    fail(f"验收记录 Task 不匹配（记录={rec.get('taskId')}，当前={task_id}）")
+if cur_disp and rec.get("dispatchId") != cur_disp:
+    fail(f"验收记录已过期：绑定 Dispatch={rec.get('dispatchId')}，当前 Dispatch={cur_disp}")
+if not rec.get("dispatchId"):
+    fail("验收记录缺少 dispatchId 绑定")
+if cur_spec_sha and rec.get("specSha256") and rec.get("specSha256") != cur_spec_sha:
+    fail("验收记录 specSha256 与当前任务不一致，已过期")
+
+# 核验所有声明产物存在、可读且摘要一致
+artifacts = rec.get("artifacts") or []
+if not isinstance(artifacts, list):
+    fail("验收记录的 artifacts 字段不是数组")
+verified_arts = []
+for art in artifacts:
+    if not isinstance(art, dict) or not art.get("path"):
+        fail("验收产物条目格式无效")
+    ap = art["path"]
+    if not os.path.isfile(ap) or not os.access(ap, os.R_OK):
+        fail(f"上游验收产物缺失或不可读：{ap}")
+    want_sha = art.get("sha256", "")
+    if want_sha:
+        h = hashlib.sha256()
+        with open(ap, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        got_sha = h.hexdigest()
+        if got_sha != want_sha:
+            fail(f"上游验收产物摘要已漂移：{ap}")
+    verified_arts.append({"path": ap, "sha256": want_sha, "role": art.get("role", "artifact")})
+
+kind = rec.get("kind", "")
+if cond == "reported":
+    if kind not in ("reported", "accepted", "approved"):
+        fail(f"验收记录类型 {kind!r} 不满足 reported 条件")
+    if rec.get("reportValid") is not True and rec.get("passed") is not True:
+        fail("上游报告未通过可读性校验（reportValid != true）")
+elif cond == "accepted":
+    if kind not in ("accepted", "approved"):
+        fail(f"上游仅有 {kind!r} 记录，未达到 accepted 验收条件")
+    if rec.get("passed") is not True:
+        fail("上游独立验收未通过（passed != true）")
+    if rec.get("exitCode") is not None and rec.get("exitCode") != 0:
+        fail(f"上游独立验收原始退出码非 0（exitCode={rec.get('exitCode')}）")
+elif cond == "approved":
+    if kind != "approved" or rec.get("approved") is not True:
+        fail("上游缺少显式动作批准（approved != true）")
+    if rec.get("passed") is not True:
+        fail("上游验收未通过，不能放行 approved 依赖")
+    if not str(rec.get("approvedBy", "")).strip() or not str(rec.get("approvedAction", "")).strip():
+        fail("上游批准记录缺少 approvedBy 或 approvedAction")
+else:
+    fail(f"未知依赖条件：{cond}")
+
+open(art_out, "w", encoding="utf-8").write(json.dumps(verified_arts, ensure_ascii=False) + "\n")
+open(reason_out, "w", encoding="utf-8").write("")
+sys.exit(0)
+PY
+}
+
+# 检查所有依赖：返回 0 表示全部就绪，并把上游已核验产物写入 $2；失败时把原因写到 $3
+deps_ready() { # <name> <arts_out_file> <reason_out_file>
+  local t="$1" arts_out="$2" reason_out="$3" dep d_tid st cond tmp_art tmp_why
+  printf '[]\n' >"$arts_out"
+  : >"$reason_out"
+  tmp_art="$(mktemp "$STATE/.art.XXXXXX")" || return 1
+  tmp_why="$(mktemp "$STATE/.why.XXXXXX")" || { rm -f "$tmp_art"; return 1; }
   for dep in ${DEPS_LIST[$t]}; do
     d_tid="${TASK_ID_OF[$dep]:-}"
-    [ -n "$d_tid" ] || return 1
-    st="$(task_status_of "$d_tid")"
-    [ "$st" = "completed" ] || return 1
-    acc="$STATE/acceptance/$d_tid.json"
-    if [ -f "$acc" ]; then
-      jq -e '.passed == true' "$acc" >/dev/null 2>&1 || return 1
+    if [ -z "$d_tid" ]; then
+      printf '上游 %s 缺少 taskId' "$dep" >"$reason_out"
+      rm -f "$tmp_art" "$tmp_why"
+      return 1
     fi
+    st="$(task_status_of "$d_tid")"
+    if [ "$st" != "completed" ]; then
+      printf '上游 %s（%s）尚未完成（当前状态：%s）' "$dep" "$d_tid" "${st:-未知}" >"$reason_out"
+      rm -f "$tmp_art" "$tmp_why"
+      return 1
+    fi
+    cond="${DEP_COND[$t:$dep]:-accepted}"
+    if ! check_upstream_acceptance "$dep" "$d_tid" "$cond" "$tmp_art" "$tmp_why"; then
+      printf '上游 %s（%s，需 %s）验收未满足：%s' "$dep" "$d_tid" "$cond" "$(cat "$tmp_why")" >"$reason_out"
+      rm -f "$tmp_art" "$tmp_why"
+      return 1
+    fi
+    # 合并上游已核验产物
+    jq -cs --arg dep "$dep" '.[0] + [.[1][] | . + {fromTask:$dep}]' "$arts_out" "$tmp_art" >"${arts_out}.next" \
+      && mv "${arts_out}.next" "$arts_out"
   done
+  rm -f "$tmp_art" "$tmp_why"
   return 0
 }
 
-# 先记录已有 pending / active / waiting 状态
+# 分类每个任务：active / completed / pendingVerification / failedTasks / waiting / ELIGIBLE
 declare -a ELIGIBLE=()
+declare -A UPSTREAM_ARTS_JSON=()
+_tmp_arts="$(mktemp "$STATE/.uarts.XXXXXX")" || fail2 "建不了临时文件"
+_tmp_why="$(mktemp "$STATE/.uwhy.XXXXXX")" || { rm -f "$_tmp_arts"; fail2 "建不了临时文件"; }
+
 for t in "${ORDER[@]}"; do
   tid="${TASK_ID_OF[$t]:-}"
   [ -n "$tid" ] || continue
   st="$(task_status_of "$tid")"
   disp_id="$(jq -r --arg n "$t" '.tasks[$n].dispatchId // empty' "$STATE_FILE")"
   uncertain="$(jq -r --arg n "$t" '.tasks[$n].launchUncertain // false' "$STATE_FILE")"
-  if [ -n "$disp_id" ] || [ "$uncertain" = "true" ] || task_has_active_worker "$tid" "$t"; then
-    if task_has_active_worker "$tid" "$t"; then
-      active_json="$(jq -c --arg name "$t" --arg id "$tid" --arg json "$st" '. + [{name:$name, taskId:$id, status:$json}]' <<<"$active_json")"
-    elif [ "$uncertain" = "true" ]; then
-      waiting_json="$(jq -c --arg name "$t" --arg id "$tid" --arg why "上次启动回执不确定，需先对账（不自动重派）" \
-        '. + [{name:$name, taskId:$id, reason:$why}]' <<<"$waiting_json")"
-    else
-      waiting_json="$(jq -c --arg name "$t" --arg id "$tid" --arg json "$st" \
-        '. + [{name:$name, taskId:$id, status:$json, reason:"已派过，等待结果/人工重试"}]' <<<"$waiting_json")"
-    fi
+
+  if task_has_active_worker "$tid" "$t"; then
+    active_json="$(jq -c --arg name "$t" --arg id "$tid" --arg st "$st" \
+      '. + [{name:$name, taskId:$id, status:$st}]' <<<"$active_json")"
     continue
   fi
-  if [ "$st" != "ready" ]; then
-    waiting_json="$(jq -c --arg name "$t" --arg id "$tid" --arg json "$st" \
-      '. + [{name:$name, taskId:$id, status:$json, reason:"等待依赖或尚未就绪"}]' <<<"$waiting_json")"
-    continue
-  fi
-  if ! deps_ready "$t"; then
-    waiting_json="$(jq -c --arg name "$t" --arg id "$tid" --arg why "上游 Task 未完成或本地验收未通过" \
+
+  if [ "$uncertain" = "true" ]; then
+    waiting_json="$(jq -c --arg name "$t" --arg id "$tid" --arg why "上次启动回执不确定，需先对账（不自动重派）" \
       '. + [{name:$name, taskId:$id, reason:$why}]' <<<"$waiting_json")"
     continue
   fi
+
+  if [ "$st" = "completed" ]; then
+    # 已完成的任务绝不混入 waiting：按是否已有通过的独立验收分成 completed 与 pendingVerification
+    if check_upstream_acceptance "$t" "$tid" "accepted" "$_tmp_arts" "$_tmp_why" 2>/dev/null; then
+      completed_json="$(jq -c --arg name "$t" --arg id "$tid" --arg st "$st" --arg ver "accepted" \
+        '. + [{name:$name, taskId:$id, status:$st, verification:$ver}]' <<<"$completed_json")"
+    else
+      acc_why="$(cat "$_tmp_why")"
+      if check_upstream_acceptance "$t" "$tid" "reported" "$_tmp_arts" "$_tmp_why" 2>/dev/null; then
+        completed_json="$(jq -c --arg name "$t" --arg id "$tid" --arg st "$st" --arg ver "reported" \
+          '. + [{name:$name, taskId:$id, status:$st, verification:$ver}]' <<<"$completed_json")"
+      else
+        pending_verification_json="$(jq -c --arg name "$t" --arg id "$tid" --arg st "$st" \
+          --arg why "$acc_why" \
+          '. + [{name:$name, taskId:$id, status:$st, reason:$why}]' <<<"$pending_verification_json")"
+      fi
+    fi
+    continue
+  fi
+
+  case "$st" in
+    failed|cancelled|canceled|abandoned)
+      failed_tasks_json="$(jq -c --arg name "$t" --arg id "$tid" --arg st "$st" \
+        '. + [{name:$name, taskId:$id, status:$st}]' <<<"$failed_tasks_json")"
+      continue
+      ;;
+  esac
+
+  if [ -n "$disp_id" ]; then
+    # 已派过但 worker 已退出且任务既非 completed 也非 failed（例如等待人工重试）
+    waiting_json="$(jq -c --arg name "$t" --arg id "$tid" --arg st "$st" \
+      '. + [{name:$name, taskId:$id, status:$st, reason:"已派过且当前无活跃 worker，等待结果核对或人工重派"}]' <<<"$waiting_json")"
+    continue
+  fi
+
+  if [ "$st" != "ready" ]; then
+    waiting_json="$(jq -c --arg name "$t" --arg id "$tid" --arg st "$st" \
+      '. + [{name:$name, taskId:$id, status:$st, reason:"等待上游依赖或尚未就绪"}]' <<<"$waiting_json")"
+    continue
+  fi
+
+  if ! deps_ready "$t" "$_tmp_arts" "$_tmp_why"; then
+    waiting_json="$(jq -c --arg name "$t" --arg id "$tid" --arg why "$(cat "$_tmp_why")" \
+      '. + [{name:$name, taskId:$id, reason:$why}]' <<<"$waiting_json")"
+    continue
+  fi
+
+  UPSTREAM_ARTS_JSON["$t"]="$(cat "$_tmp_arts")"
   ELIGIBLE+=("$t")
 done
+rm -f -- "$_tmp_arts" "$_tmp_why"
 
-# 计算本次可用的空位（活跃 + 本次已启动），逐个补派
+# 计算本次可用的空位（活跃 + 本次已启动），在 Run 并发锁内逐个补派
 launched_this_pass=0
 for t in "${ELIGIBLE[@]}"; do
   if [ $((active_count + launched_this_pass)) -ge "$MAX_CONCURRENT" ]; then
@@ -740,6 +1101,14 @@ for t in "${ELIGIBLE[@]}"; do
     launch_failed=1
     continue
   fi
+
+  # 若存在上游已核验的只读产物，先通过 task-update --note 记录其路径与摘要供下游核对（不改动 specSha256）
+  u_arts="${UPSTREAM_ARTS_JSON[$t]:-[]}"
+  if [ "$(jq 'length' <<<"$u_arts")" -gt 0 ]; then
+    note_txt="$(jq -r 'map("[\(.fromTask)/\(.role)] \(.path) (sha256=\(.sha256[0:12]))") | "已核验上游只读产物：" + join("; ")' <<<"$u_arts")"
+    orca_json orchestration task-update --run "$RUN" --task "$tid" --note "$note_txt" >/dev/null 2>&1 || true
+  fi
+
   args=(--raw --task "$tid" --run "$RUN" --title "$title" --name "$t")
   [ "${SLOT_OF[$t]}" = "frontend" ] && args+=(--frontend)
   [ "${SLOT_OF[$t]}" = "hard" ] && args+=(--hard)
@@ -750,10 +1119,9 @@ for t in "${ELIGIBLE[@]}"; do
   rc=$?
   err_txt="$(cat -- "$err_file" 2>/dev/null || true)"
   rm -f -- "$err_file"
-  log_line "dispatch $t rc=$rc out=$out err=$err_txt"
+  log_line "dispatch $t rc=$rc ok=$(printf '%s' "$out" | jq -r '.ok // "invalid"' 2>/dev/null || echo invalid)"
 
   if [ "$rc" -ne 0 ] || ! printf '%s' "$out" | jq -e '.ok == true' >/dev/null 2>&1; then
-    # 启动过程可能已在 Orca 侧产生部分状态：记为不确定，禁止下次自动重派
     state_update --arg n "$t" --arg ts "$(date -Is)" '
       .tasks[$n].launchUncertain = true | .tasks[$n].launchErrorAt = $ts
     ' 2>/dev/null || true
@@ -773,16 +1141,28 @@ for t in "${ELIGIBLE[@]}"; do
     launch_failed=1
     break
   fi
-  state_update --arg n "$t" --arg d "$disp" --arg ts "$(date -Is)" '
+  state_update --arg n "$t" --arg d "$disp" --argjson uarts "$u_arts" --arg ts "$(date -Is)" '
     .tasks[$n].dispatchId = $d |
     .tasks[$n].dispatches = ((.tasks[$n].dispatches // []) + [$d]) |
+    .tasks[$n].upstreamArtifacts = $uarts |
     .tasks[$n].dispatchedAt = $ts |
     .tasks[$n].launchUncertain = false
   ' || { launch_failed=1; break; }
-  dispatched_json="$(jq -c --arg name "$t" --arg id "$tid" --arg dispatch "$disp" \
-    '. + [{name:$name, taskId:$id, dispatchId:$dispatch}]' <<<"$dispatched_json")"
+  dispatched_json="$(jq -c --arg name "$t" --arg id "$tid" --arg dispatch "$disp" --argjson uarts "$u_arts" \
+    '. + [{name:$name, taskId:$id, dispatchId:$dispatch, upstreamArtifacts:$uarts}]' <<<"$dispatched_json")"
   launched_this_pass=$((launched_this_pass + 1))
 done
+
+# 定期清理过期 fanout 日志
+case "$RETENTION_DAYS" in
+  ''|*[!0-9]*) ;;
+  *)
+    if [ "$RETENTION_DAYS" -ge 1 ]; then
+      find "$STATE" -maxdepth 1 -type f -name 'fanout-*.log' \
+        -mtime "+$RETENTION_DAYS" ! -path "$LOG" -delete 2>/dev/null || true
+    fi
+    ;;
+esac
 
 # ---- 输出 ------------------------------------------------------------------
 if [ "$JSON_OUT" -eq 1 ]; then
@@ -791,22 +1171,36 @@ if [ "$JSON_OUT" -eq 1 ]; then
     --argjson active "$active_count" --argjson launched "$launched_this_pass" \
     --argjson dispatched "$dispatched_json" --argjson pending "$pending_capacity_json" \
     --argjson waiting "$waiting_json" --argjson activeList "$active_json" \
-    --argjson failed "$failed_json" \
+    --argjson completed "$completed_json" --argjson pendingVerify "$pending_verification_json" \
+    --argjson failedTasks "$failed_tasks_json" --argjson failed "$failed_json" \
     '{run:$run, runSource:$source, created:$created, reused:($reused==1),
       activeBefore:$active, launched:$launched, dispatched:$dispatched,
       pendingCapacity:$pending, waiting:$waiting, active:$activeList,
-      failed:$failed, log:$log}'
+      completed:$completed, pendingVerification:$pendingVerify,
+      failedTasks:$failedTasks, failed:$failed, log:$log}'
 else
   printf '\n=== fan-out 已推进一次 ===\n'
   printf 'Run：%s（%s）\n' "$RUN" "$RUN_SOURCE"
   printf '本次新建 %s 个 Task%s；活跃 worker %s，本次启动 %s 个。\n' "$CREATED" "$([ "$REUSED" -eq 1 ] && printf '（复用原图）' || true)" "$active_count" "$launched_this_pass"
   if [ "$(printf '%s' "$dispatched_json" | jq 'length')" -gt 0 ]; then
-    printf '\n已启动：\n'
+    printf '\n已放行启动：\n'
     printf '%s' "$dispatched_json" | jq -r '.[] | "  \(.name)  task=\(.taskId)  dispatch=\(.dispatchId)"'
   fi
   if [ "$(printf '%s' "$pending_capacity_json" | jq 'length')" -gt 0 ]; then
-    printf '\n待下次（并发已满）：\n'
+    printf '\n等待资源（并发已满）：\n'
     printf '%s' "$pending_capacity_json" | jq -r '.[] | "  \(.name)  task=\(.taskId)"'
+  fi
+  if [ "$(printf '%s' "$pending_verification_json" | jq 'length')" -gt 0 ]; then
+    printf '\n待核验（已完成但未达验收口径）：\n'
+    printf '%s' "$pending_verification_json" | jq -r '.[] | "  \(.name)  task=\(.taskId)  \(.reason)"'
+  fi
+  if [ "$(printf '%s' "$completed_json" | jq 'length')" -gt 0 ]; then
+    printf '\n已完成：\n'
+    printf '%s' "$completed_json" | jq -r '.[] | "  \(.name)  task=\(.taskId)  [\(.verification)]"'
+  fi
+  if [ "$(printf '%s' "$failed_tasks_json" | jq 'length')" -gt 0 ]; then
+    printf '\n任务失败：\n'
+    printf '%s' "$failed_tasks_json" | jq -r '.[] | "  \(.name)  task=\(.taskId)  status=\(.status)"'
   fi
   if [ "$(printf '%s' "$waiting_json" | jq 'length')" -gt 0 ]; then
     printf '\n等待中：\n'
@@ -817,7 +1211,7 @@ else
     printf '%s' "$active_json" | jq -r '.[] | "  \(.name)  task=\(.taskId)  status=\(.status)"'
   fi
   if [ "$(printf '%s' "$failed_json" | jq 'length')" -gt 0 ]; then
-    printf '\n失败/需对账：\n'
+    printf '\n启动失败/需对账：\n'
     printf '%s' "$failed_json" | jq -r '.[] | "  \(.name)  task=\(.taskId)  \(.reason)"' >&2
   fi
   printf '\nOrca 会在 worker 回报时唤醒；不要等待。看全局：orca-status --run %s\n' "$RUN"

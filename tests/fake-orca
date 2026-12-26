@@ -179,11 +179,11 @@ if sub == "task-list":
     if run_id not in state["runs"]:
         err("run_not_found", "no run")
     resolve_pending(run_id)
-    include_spec = os.environ.get("FAKE_ORCA_TASK_SPEC_IN_LIST") == "1"
+    include_spec = os.environ.get("FAKE_ORCA_TASK_SPEC_IN_LIST", "1" if "--full" in opts else "0") == "1"
     out({"ok": True, "result": {"tasks": [
         {
             "id": t["id"], "title": t["title"], "status": t["status"],
-            **({"spec": t.get("spec", "")} if include_spec else {}),
+            **({"spec": t.get("spec", ""), "deps": t.get("deps", [])} if include_spec else {}),
         }
         for t in state["tasks"][run_id].values()
     ]}})
@@ -191,6 +191,8 @@ if sub == "task-list":
 if sub == "worker-list":
     if run_id not in state["runs"]:
         err("run_not_found", "no run")
+    if os.getenv("FAKE_ORCA_MORE_WORKERS"):
+        out({"ok": True, "result": {"workers": state["workers"][run_id], "nextCursor":"page2"}})
     out({"ok": True, "result": {"workers": state["workers"][run_id]}})
 
 if sub == "worker-start":
@@ -216,9 +218,10 @@ if sub == "worker-start":
     elif isinstance(tree, str) and tree.startswith("path:"):
         tree = tree[5:]
     else:
-        tree = "/tmp/fake-tree-" + did
+        # 模拟服务不建真实子树。验收用的是调用者在临时夹具中准备好的实际候选。
+        tree = os.environ.get("FAKE_ORCA_WORKSPACE", os.getcwd())
     state["workers"][run_id].append({
-        "dispatchId": did, "runId": run_id, "taskId": tid, "state": "dispatched", "liveness": "live",
+        "dispatchId": did, "runId": run_id, "taskId": tid, "retryOf": opts.get("--retry-of"), "state": "dispatched", "liveness": "live",
         "workspace": tree, "agent": opts.get("--agent"),
         "model": opts.get("--model"), "effort": opts.get("--effort"),
     })
@@ -284,7 +287,12 @@ if sub == "worker-read":
     out({"ok": True, "result": {"output": "ok"}})
 
 if sub == "task-update":
-    tid = opts.get("--task")
+    if "--help" in opts:
+        print("task-update --id <task> --note <note>")
+        sys.exit(0)
+    tid = opts.get("--id")
+    if os.getenv("FAKE_ORCA_FAIL_NOTE") == "1":
+        err("no_note", "handoff unavailable")
     note = opts.get("--note")
     if run_id in state["tasks"] and tid in state["tasks"][run_id] and note:
         state["tasks"][run_id][tid].setdefault("notes", []).append(note)

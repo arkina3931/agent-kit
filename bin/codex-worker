@@ -7,6 +7,8 @@
 #
 # 所有 `--readonly` 会诊无论在哪都走这里：显式 `-s read-only`。
 # 这里不依赖 Codex CLI 的默认权限：沙箱、档位、网络开关都由脚本显式给。
+# 写入前持有全树锁。发现同树 Orca 预留后通过 worker-show 确认已退出，未知返回 4。
+# 只读调用不争抢写锁。续聊预留和结算保存在 state/codex/sessions，超时和失败也结算。
 #
 # 绝不裸跑 `codex exec`。
 #
@@ -20,7 +22,7 @@
 #   --model <slug>      默认取 models.env 的 AK_WORKER_MODEL
 #   --effort <level>    默认取 AK_WORKER_EFFORT；合法档位见 models.env 的 AK_EFFORT_LEVELS
 #   --resume <id>       续会话（codex exec resume）；校验原工作树/权限/网络未被扩大
-#   --schema <file>     要求 JSON 输出，按这个 schema
+#   --schema <file>     校验 JSON 输出。仅支持本地验证器实现的关键字，未知关键字拒绝启动
 #   --readonly          只读沙箱，用在"评估/调研/审查"这类不该动文件的活
 #   --network           显式允许写任务访问外网（默认关闭，只用于限域准备步骤）
 #   --force-new         兼容参数；活跃写锁存在时仍然拒绝，不会并发开第二个写者
@@ -35,9 +37,10 @@
 #   AK_HUMAN_OVERRIDE=1 与交互终端同时给出时，才允许覆盖个别防呆限制
 #
 # 退出码：0 成功；1 参数或环境错误；2 Codex 调用失败或结果不合法；3 超时；
-#         4 同工作树已有活跃写者。
+#         4 同工作树已有活跃写者或无法确认已退出。
 
 set -uo pipefail
+umask 077
 
 KIT="${AGENT_KIT:-$HOME/.agent-kit}"
 STATE="$KIT/state/codex"
@@ -139,6 +142,8 @@ command -v codex >/dev/null 2>&1 || die "找不到 codex。确认 Codex CLI 已�
 if [ -n "$SCHEMA" ]; then
   [ -f "$SCHEMA" ] || die "schema 文件不存在：$SCHEMA"
   SCHEMA="$(cd "$(dirname "$SCHEMA")" && pwd -P)/$(basename "$SCHEMA")"
+  schema_sha="$(sha256sum <"$SCHEMA")" || die "无法读取 schema"
+  ak_validate_json_schema "$SCHEMA" || exit 2
 fi
 
 # 简报必须带填好的「判定：」行，规则在 lib.sh 的 ak_has_verdict。
@@ -159,34 +164,12 @@ SESSION_META=""
 PRIOR_ELAPSED=0
 PRIOR_RESUMES=0
 if [ -n "$RESUME" ]; then
-  safe_sid="$(printf '%s' "$RESUME" | tr -c 'A-Za-z0-9_.-' '_')"
-  if [ -f "$STATE/sessions/$safe_sid.json" ]; then
-    SESSION_META="$(cat -- "$STATE/sessions/$safe_sid.json")"
-  else
-    # 兼容旧状态：从已有的 .session 文件找 run_id，再读同 run 的元数据/日志头。
-    for sf in "$STATE"/*.session; do
-      [ -f "$sf" ] || continue
-      [ "$(cat -- "$sf" 2>/dev/null)" = "$RESUME" ] || continue
-      rid="$(basename "$sf" .session)"
-      if [ -f "$STATE/meta-$rid.json" ]; then
-        SESSION_META="$(cat -- "$STATE/meta-$rid.json")"
-      elif [ -f "$STATE/$rid.log" ]; then
-        hdr="$(head -n 3 "$STATE/$rid.log" 2>/dev/null | tr '\n' ' ')"
-        m_tree="$(printf '%s' "$hdr" | sed -n 's/.*tree=\([^ ]*\) model=.*/\1/p')"
-        m_model="$(printf '%s' "$hdr" | sed -n 's/.* model=\([^ ]*\) effort=.*/\1/p')"
-        m_effort="$(printf '%s' "$hdr" | sed -n 's/.* effort=\([^ ]*\) sandbox=.*/\1/p')"
-        m_sandbox="$(printf '%s' "$hdr" | sed -n 's/.* sandbox=\([^ ]*\).*/\1/p')"
-        m_net="$(printf '%s' "$hdr" | sed -n 's/.* network=\([^ ]*\).*/\1/p')"
-        if [ -n "$m_tree" ] && [ -n "$m_sandbox" ] && [ -n "$m_model" ] && [ -n "$m_effort" ] \
-           && { [ "$m_net" = "true" ] || [ "$m_net" = "false" ]; }; then
-          SESSION_META="$(jq -nc --arg tree "$m_tree" --arg sandbox "$m_sandbox" \
-            --arg model "$m_model" --arg effort "$m_effort" --argjson net "$m_net" \
-            '{tree:$tree, sandbox:$sandbox, network:$net, model:$model, effort:$effort, timeout:5400}')"
-        fi
-      fi
-      break
-    done
-  fi
+  [[ "$RESUME" =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]] || die "会话 ID 非法"
+  # 旧日志不能证明累计预算。连只读续聊也须锁定同一份账本，直至结算。
+  exec 8>>"$LOCK_DIR/session-$RESUME.lock" || die "打不开会话锁"
+  flock -n 8 || die "该会话正在续聊"
+  ledger="$STATE/sessions/$RESUME.json"
+  SESSION_META="$(cat -- "$ledger" 2>/dev/null)" || die "缺会话预算记录，先按旧日志核对"
   if [ -n "$SESSION_META" ]; then
     # 授权关键字段必须完整且类型合法；缺任一项一律拒绝自动恢复（防止残缺记录恢复成写模式）。
     if ! printf '%s' "$SESSION_META" | jq -e '
@@ -196,9 +179,11 @@ if [ -n "$RESUME" ]; then
       (.network | type == "boolean") and
       (.model | type == "string" and length > 0) and
       (.effort | type == "string" and length > 0) and
-      (.timeout | type == "number" and . > 0)
+      (.timeout | type == "number" and . > 0 and . == floor) and
+      ([.totalElapsedSec, .resumeCount] | all(.[]; type == "number" and . >= 0 and . == floor)) and
+      (.reservedBy == null and .replacedBy == null)
     ' >/dev/null 2>&1; then
-      die "会话 $RESUME 的授权元数据残缺或不合法（缺少 tree/sandbox/network/model/effort/timeout），拒绝自动恢复"
+      die "会话 $RESUME 的授权/预算记录不完整、已移交或有待对账的预留，拒绝自动恢复"
     fi
     m_root="$(printf '%s' "$SESSION_META" | jq -r '.worktreeRoot // empty')"
     m_tree="$(printf '%s' "$SESSION_META" | jq -r '.tree // empty')"
@@ -237,7 +222,7 @@ if [ -n "$RESUME" ]; then
       die "续聊不能放大剩余时间预算：剩余 ${rem_budget}s（总预算 ${m_timeout}s，已用 ${PRIOR_ELAPSED}s），本次请求 ${TIMEOUT}s"
     fi
   else
-    die "找不到会话 $RESUME 的元数据或旧日志，无法核对原工作树、沙箱、网络与预算；拒绝续聊。先 worker-show/查日志确认，或新起一个 worker"
+    die "会话 $RESUME 的预算记录为空，拒绝续聊"
   fi
 fi
 
@@ -254,6 +239,12 @@ if [ "$SANDBOX" = "workspace-write" ]; then
     printf '  活性未明时禁止强制新建第二个写者，--force-new 也不会放行。\n' >&2
     exit 4
   fi
+  if [ -d "$KIT/state/orca/reservations" ] || [ -d "$KIT/state/orca/retries" ]; then
+    ak_check_writer_chain "$WORKTREE_ROOT" 3<<<'{"result":{"workers":[]}}' 4<<<'{}' || {
+      printf 'codex-worker: 未确认同树 Orca 写者已退出，不启动直接写入。\n' >&2
+      exit 4
+    }
+  fi
 fi
 
 run_id="$(date +%Y%m%d-%H%M%S)-$$-${RANDOM}"
@@ -261,7 +252,7 @@ log="$STATE/$run_id.log"
 session_file="$STATE/$run_id.session"
 meta_file="$STATE/meta-$run_id.json"
 done_file="$STATE/done-$run_id.json"
-BRIEF_FILE="$STATE/$run_id.brief.md"
+mkdir -p "$STATE/sessions" || die "建不了会话目录"
 HOST="$(hostname 2>/dev/null || printf host)"
 
 if [ "$SANDBOX" = "workspace-write" ]; then
@@ -291,14 +282,22 @@ BRIEF="你是执行方，不是决策方。任务、接口契约和验收标准�
 任务：
 $TASK"
 
-( umask 077; printf '%s\n' "$BRIEF" >"$BRIEF_FILE" ) || die "写不了简报：$BRIEF_FILE"
+# 临时文件和最终记录在同一文件系统，失败时保留上一次完整记录。
+save_json() {
+  local dest="$1" tmp
+  shift
+  tmp="$(mktemp "$STATE/.ledger.XXXXXX")" || return 1
+  if jq -ec "$@" >"$tmp" && mv -fT -- "$tmp" "$dest"; then return 0; fi
+  rm -f -- "$tmp"
+  return 1
+}
 
 write_meta() {
   local pid="$1" resume_of="${2:-}" elapsed="${3:-$PRIOR_ELAPSED}" resumes="${4:-$PRIOR_RESUMES}"
   local orig_budget="${m_timeout:-$TIMEOUT}"
   (
     umask 077
-    jq -nc --arg run "$run_id" --arg tree "$CALL_DIR" --arg root "$WORKTREE_ROOT" \
+    save_json "$meta_file" -n --arg run "$run_id" --arg tree "$CALL_DIR" --arg root "$WORKTREE_ROOT" \
       --arg sandbox "$SANDBOX" --argjson network "$NETWORK" \
       --arg model "$MODEL" --arg effort "$EFFORT" \
       --argjson timeout "$orig_budget" --argjson step_timeout "$TIMEOUT" \
@@ -308,18 +307,46 @@ write_meta() {
       '{runId:$run, tree:$tree, worktreeRoot:$root, sandbox:$sandbox, network:($network == 1),
         model:$model, effort:$effort, timeout:$timeout, stepTimeout:$step_timeout,
         totalElapsedSec:$total_elapsed, resumeCount:$resume_count,
-        pid:$pid, host:$host, resumeOf:$resume_of, createdAt:$ts}' >"$meta_file"
-  ) || die "写不了元数据：$meta_file"
+        pid:$pid, host:$host, resumeOf:$resume_of, createdAt:$ts}'
+  ) || { printf 'codex-worker: 写不了元数据 %s\n' "$meta_file" >&2; return 2; }
 }
-write_meta "$$" "$RESUME" "$PRIOR_ELAPSED" "$PRIOR_RESUMES"
+write_meta "$$" "$RESUME" "$PRIOR_ELAPSED" "$PRIOR_RESUMES" || exit 2
+new_resumes="$PRIOR_RESUMES"
+if [ -n "$RESUME" ]; then
+  new_resumes=$((PRIOR_RESUMES + 1))
+  save_json "$ledger" --arg run "$run_id" --argjson step "$TIMEOUT" \
+    '.reservedBy=$run | .resumeCount+=1 | .totalElapsedSec+=$step' "$ledger" \
+    || die "预留续聊预算失败，不发起调用"
+fi
 
-run_once() {
+settle_session() {
+  local sid="$1" elapsed="$2" next="$STATE/sessions/$1.json"
+  write_meta "$BASHPID" "$RESUME" "$elapsed" "$new_resumes" || return 2
+  if [ -n "$sid" ] && ! [[ "$sid" =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]]; then return 2; fi
+  if [ -n "$RESUME" ]; then
+    # 新 ID 接管同一笔预算，旧 ID 的历史仍可查账，不能分叉续聊。
+    if [ -n "$sid" ] && [ "$sid" != "$RESUME" ]; then
+      save_json "$ledger" --arg next "$sid" '.replacedBy=$next' "$meta_file" || return 2
+    else
+      save_json "$ledger" '.' "$meta_file" || return 2
+    fi
+  fi
+  if [ -n "$sid" ] && [ "$sid" != "$RESUME" ]; then
+    # 新会话只可创建新记录，绝不能重置已存在的预算。
+    if ! ln -T -- "$meta_file" "$next" 2>/dev/null; then
+      [ -z "$RESUME" ] && [ -f "$next" ] || return 2
+      printf 'codex-worker: 收到重复的会话 ID，保留已有预算记录。\n' >&2
+    fi
+  fi
+  [ -z "$sid" ] || printf '%s\n' "$sid" >"$session_file"
+}
+
+run_once() (
   local -a cmd
-  local net_bool="false" start_epoch end_epoch step_elapsed new_elapsed new_resumes
-  start_epoch="$(date +%s)"
-  new_resumes="$PRIOR_RESUMES"
-  [ -n "$RESUME" ] && new_resumes=$((PRIOR_RESUMES + 1))
-  write_meta "$BASHPID" "$RESUME" "$PRIOR_ELAPSED" "$new_resumes" >/dev/null 2>&1 || true
+  local net_bool="false" start_epoch end_epoch step_elapsed new_elapsed raw
+  raw="$(mktemp -d "$STATE/.result.XXXXXX")" || return 2
+  trap 'rm -rf -- "$raw"' EXIT
+  write_meta "$BASHPID" "$RESUME" "$PRIOR_ELAPSED" "$new_resumes" || return 2
   [ "$NETWORK" -eq 1 ] && net_bool="true"
   if [ -n "$RESUME" ]; then
     cmd=(codex exec resume "$RESUME"
@@ -327,7 +354,7 @@ run_once() {
       -c "model_reasoning_effort=$EFFORT"
       -c "sandbox_mode=$SANDBOX"
       --json
-      -o "$log.last")
+      -o "$raw/last")
     if [ "$SANDBOX" = "workspace-write" ]; then
       cmd+=(-c "sandbox_workspace_write.network_access=$net_bool")
     fi
@@ -338,13 +365,17 @@ run_once() {
       -s "$SANDBOX"
       -c "model_reasoning_effort=$EFFORT"
       --json
-      -o "$log.last")
+      -o "$raw/last")
     if [ "$SANDBOX" = "workspace-write" ]; then
       cmd+=(-c "sandbox_workspace_write.network_access=$net_bool")
     fi
   fi
-  [ -n "$SCHEMA" ] && cmd+=(--output-schema "$SCHEMA")
-  cmd+=("$(cat "$BRIEF_FILE")")
+  if [ -n "$SCHEMA" ]; then
+    cp -- "$SCHEMA" "$raw/schema.json" && chmod 400 "$raw/schema.json" &&
+      [ "$(sha256sum <"$raw/schema.json")" = "$schema_sha" ] || return 2
+    cmd+=(--output-schema "$raw/schema.json")
+  fi
+  cmd+=("$BRIEF")
 
   (
     umask 077
@@ -352,29 +383,26 @@ run_once() {
       printf '## codex-worker %s\n' "$run_id"
       printf '## worktree=%s tree=%s model=%s effort=%s sandbox=%s network=%s resume=%s schema=%s\n\n' \
         "$WORKTREE_ROOT" "$TREE" "$MODEL" "$EFFORT" "$SANDBOX" "$net_bool" "${RESUME:-none}" "${SCHEMA:-none}"
-      printf '## task\n%s\n\n## events\n' "$TASK"
     } >"$log"
   )
 
   # 子进程继承已持有的写锁 fd 9；整个 codex exec 生命周期锁都不放。
+  start_epoch="$(date +%s)"
   ( cd "$TREE" && timeout --signal=TERM --kill-after=10 "$TIMEOUT" "${cmd[@]}" </dev/null ) \
-    >"$log.jsonl" 2>"$log.err"
+    >"$raw/events" 2>/dev/null
   local rc=$?
   end_epoch="$(date +%s)"
   step_elapsed=$((end_epoch - start_epoch))
   [ "$step_elapsed" -lt 0 ] && step_elapsed=0
+  if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$step_elapsed" -lt "$TIMEOUT" ]; then
+    step_elapsed="$TIMEOUT"
+  fi
   new_elapsed=$((PRIOR_ELAPSED + step_elapsed))
-
   local sid
-  sid="$(grep -o '"thread_id":"[^"]*"' "$log.jsonl" 2>/dev/null | head -1 | cut -d'"' -f4)"
-  if [ -n "$sid" ]; then
-    ( umask 077; printf '%s\n' "$sid" >"$session_file" )
-    safe_sid="$(printf '%s' "$sid" | tr -c 'A-Za-z0-9_.-' '_')"
-    mkdir -p "$STATE/sessions" 2>/dev/null || true
-    write_meta "$BASHPID" "$RESUME" "$new_elapsed" "$new_resumes" >/dev/null 2>&1 || true
-    ( umask 077; cp -- "$meta_file" "$STATE/sessions/$safe_sid.json" 2>/dev/null || true )
-  else
-    write_meta "$BASHPID" "$RESUME" "$new_elapsed" "$new_resumes" >/dev/null 2>&1 || true
+  sid="$(jq -r 'select(.type=="thread.started") | .thread_id // empty' "$raw/events" 2>/dev/null | head -1)"
+  if ! settle_session "$sid" "$new_elapsed"; then
+    printf 'codex-worker: 会话结算失败，先核对记录 %s\n' "$meta_file" >&2
+    return 2
   fi
 
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
@@ -387,15 +415,14 @@ run_once() {
   if [ "$rc" -ne 0 ]; then
     ( umask 077; printf '\n## Codex 非零退出 rc=%s\n' "$rc" >>"$log" )
     printf 'codex-worker: Codex 非零退出（exit %s），即使有残留回复也不放行。日志 %s\n' "$rc" "$log" >&2
-    tail -c 1000 "$log.err" >&2 2>/dev/null || true
     return 2
   fi
 
   local last final
-  last="$(cat "$log.last" 2>/dev/null || true)"
+  last="$(cat "$raw/last" 2>/dev/null || true)"
   final="$last"
   if [ -z "$final" ]; then
-    final="$(jq -r 'select(.type=="item.completed") | .item | select(.type=="agent_message") | .text' "$log.jsonl" 2>/dev/null | tail -1)"
+    final="$(jq -r 'select(.type=="item.completed") | .item | select(.type=="agent_message") | .text' "$raw/events" 2>/dev/null | tail -1)"
   fi
   if [ -z "$final" ]; then
     ( umask 077; printf '\n## 无回复 rc=%s\n### stderr\n' "$rc" >>"$log" )
@@ -404,26 +431,26 @@ run_once() {
   fi
   if [ -n "$SCHEMA" ]; then
     local schema_err
-    if [ ! -s "$log.last" ]; then
+    if [ ! -s "$raw/last" ]; then
       ( umask 077; printf '\n## schema 输出文件为空\n' >>"$log" )
       printf 'codex-worker: 要求 JSON schema 输出，但 -o 输出文件为空。日志 %s\n' "$log" >&2
       return 2
     fi
-    if ! schema_err="$(ak_validate_json_schema "$SCHEMA" "$log.last" 2>&1)"; then
-      ( umask 077; printf '\n## schema 校验失败\n%s\n' "$schema_err" >>"$log" )
+    if [ "$(sha256sum <"$raw/schema.json")" != "$schema_sha" ] || [ "$(sha256sum <"$SCHEMA")" != "$schema_sha" ]; then
+      printf 'codex-worker: 调用期间 schema 已改变，需要重新验证。\n' >&2
+      return 2
+    fi
+    if ! schema_err="$(ak_validate_json_schema "$raw/schema.json" "$raw/last" 2>&1)"; then
+      printf '\n## schema 校验失败\n' >>"$log"
       printf 'codex-worker: 输出不符合指定 JSON schema（%s）：\n%s\n日志 %s\n' "$SCHEMA" "$schema_err" "$log" >&2
       return 2
     fi
   fi
 
-  (
-    umask 077
-    {
-      printf '\n## reply（会话 %s）\n%s\n' "${sid:-none}" "$final"
-      printf '\n## git 改动清单\n'
-      git -C "$TREE" status --short 2>&1
-    } >>"$log"
-  ) || true
+  if [ "$BG" -eq 1 ]; then
+    printf '%s\n' "$final" >"$log.reply" || return 2
+  fi
+  printf '\n## 已完成 会话=%s\n' "$sid" >>"$log"
 
   if [ "$RAW" -eq 1 ]; then
     printf '%s\n' "$final"
@@ -433,7 +460,7 @@ run_once() {
     git -C "$TREE" status --short 2>&1 | sed 's/^/  /'
   fi
   return 0
-}
+)
 
 if [ "$BG" -eq 1 ]; then
   # 后台：父进程只回「已受理」和追踪 ID，不声称结果已出。
@@ -447,9 +474,8 @@ if [ "$BG" -eq 1 ]; then
     exit "$rc"
   ) &
   bg_pid=$!
-  write_meta "$bg_pid" "$RESUME" "$PRIOR_ELAPSED" "$PRIOR_RESUMES" >/dev/null 2>&1 || true
   printf '已受理（后台）：run=%s pid=%s\n' "$run_id" "$bg_pid"
-  printf '日志：%s\n' "$log"
+  printf '日志：%s\n成功后的回复：%s.reply\n' "$log" "$log"
   printf '状态：codex-worker --status %s\n' "$run_id"
   exit 0
 fi

@@ -8,14 +8,11 @@ SRC="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/agent-kit-tests.XXXXXX")"
 trap 'chmod -R u+w "$TMP" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
-# 用仓库副本做被测 kit，并用固定测试配置避免个人调模型档位导致无关失败（D11）
+# 用仓库副本做被测 kit，保留随仓配置，隔离宿主的个人配置
 WORKKIT="$TMP/kit"
 mkdir -p "$WORKKIT"
 cp -a "$SRC/." "$WORKKIT/"
-rm -rf "$WORKKIT/.git" "$WORKKIT/state" "$WORKKIT/orca.yaml"
-cp "$WORKKIT/models.env.example" "$WORKKIT/models.env"
-sed -i 's/^AK_REVIEW_EFFORT=.*/AK_REVIEW_EFFORT="medium"/' "$WORKKIT/models.env"
-sed -i 's/^AK_REVIEW_CRITICAL_EFFORT=.*/AK_REVIEW_CRITICAL_EFFORT="max"/' "$WORKKIT/models.env"
+rm -rf "$WORKKIT/.git" "$WORKKIT/state"
 chmod +x "$WORKKIT/bin/"* "$WORKKIT/install.sh" "$WORKKIT/tests/fake-orca" 2>/dev/null || true
 
 HOME_DIR="$TMP/home"
@@ -25,6 +22,9 @@ BIN="$TMP/bin"
 cp "$WORKKIT/tests/fake-orca" "$BIN/orca"
 chmod +x "$BIN/orca"
 export HOME="$HOME_DIR"
+export CODEX_HOME="$HOME_DIR/.codex"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+unset AGENT_KIT_MODELS
 export AGENT_KIT="$WORKKIT"
 export PATH="$BIN:/usr/bin:/bin:/usr/local/bin"
 export ORCA_CLI_COMMAND="$BIN/orca"
@@ -291,27 +291,32 @@ rc=0; "$WORKKIT/bin/codex-review" --no-escalate --json >/dev/null 2>&1 || rc=$?
 assert_rc "$rc" 6 "非交互终端 --no-escalate 被拒"
 
 # 正确修复（正例实际修改候选文件）与反例（候选未变：空证据、错误位置、硬标 fixed、合法误报反证）
+cat >"$TMP/check-guard" <<'EOF'
+#!/usr/bin/env bash
+grep -qx 'guard = True' a.py
+EOF
+chmod +x "$TMP/check-guard"
 F="$(new_repo)"; cd "$F"; printf 'f=1\n' >>a.py
 rm -rf "$TMP/fcseq"; mkdir -p "$TMP/fcseq"
 cat >"$TMP/fcseq/1.payload" <<'EOF'
 {"verdict":"block","round":1,"scope":"x","blockers":1,"nits":0,"findings":[{"severity":"BLOCKER","title":"bad","where":"a.py:1","trigger":"t","impact":"i","fix":"f","runnable":false}],"previous":[]}
 EOF
 cat >"$TMP/fcseq/2.payload" <<'EOF'
-{"verdict":"pass","round":2,"scope":"x","blockers":0,"nits":0,"findings":[],"previous":[{"ref":"P1","status":"fixed","evidence":"a.py:2 added guard"}]}
+{"verdict":"pass","round":2,"scope":"x","blockers":0,"nits":0,"findings":[],"previous":[{"ref":"P1","status":"fixed","evidence":"a.py:3 added guard"}]}
 EOF
 rm -f "$FAKE_CODEX_COUNT"
-FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1 || true
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-guard" --json >/dev/null 2>&1 || true
 # 正例：真正修改候选文件后再复审
 printf 'guard = True\n' >>a.py
-out="$(FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --json 2>/dev/null)"; rc=$?
+out="$(FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-guard" --json 2>/dev/null)"; rc=$?
 assert_rc "$rc" 0 "复审修改候选并给出有效位置证据后通过"
 if printf '%s' "$out" | jq -e '.verdict=="pass" and .round==2 and (.["previous"][0].status=="fixed")' >/dev/null; then ok "复审输出记录 previous"; else bad "复审输出异常：$out"; fi
 
 # 反例 1：候选未变且硬标 fixed -> 拒绝通过（exit 5）
 FU="$(new_repo)"; cd "$FU"; printf 'f=1\n' >>a.py
 rm -f "$FAKE_CODEX_COUNT"
-FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1 || true
-FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --json >"$TMP/fu2.json" 2>/dev/null; rc=$?
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-guard" --json >/dev/null 2>&1 || true
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-guard" --json >"$TMP/fu2.json" 2>/dev/null; rc=$?
 assert_rc "$rc" 5 "候选未变声称 fixed 被拦截"
 assert_contains "$(cat "$TMP/fu2.json")" "候选未变" "候选未变拦截给出明确原因"
 
@@ -323,21 +328,21 @@ cat >"$TMP/fcseq_badloc/2.payload" <<'EOF'
 {"verdict":"pass","round":2,"scope":"x","blockers":0,"nits":0,"findings":[],"previous":[{"ref":"P1","status":"fixed","evidence":"missing.py:99 fixed"}]}
 EOF
 rm -f "$FAKE_CODEX_COUNT"
-FAKE_CODEX_SEQ_DIR="$TMP/fcseq_badloc" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1 || true
-printf 'fixed = True\n' >>a.py
-FAKE_CODEX_SEQ_DIR="$TMP/fcseq_badloc" "$WORKKIT/bin/codex-review" --json >"$TMP/fb2.json" 2>/dev/null; rc=$?
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_badloc" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-guard" --json >/dev/null 2>&1 || true
+printf 'guard = True\n' >>a.py
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_badloc" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-guard" --json >"$TMP/fb2.json" 2>/dev/null; rc=$?
 assert_rc "$rc" 5 "修复证据引用不存在位置被拦截"
 
 # 反例 3：候选未变但提供可核验的误报反证（false_positive）-> 允许关闭并记录
-FP="$(new_repo)"; cd "$FP"; printf 'f=1\n' >>a.py
+FP="$(new_repo)"; cd "$FP"; printf 'guard = True\n' >>a.py
 rm -rf "$TMP/fcseq_fp"; mkdir -p "$TMP/fcseq_fp"
 cp "$TMP/fcseq/1.payload" "$TMP/fcseq_fp/1.payload"
 cat >"$TMP/fcseq_fp/2.payload" <<'EOF'
-{"verdict":"pass","round":2,"scope":"x","blockers":0,"nits":0,"findings":[],"previous":[{"ref":"P1","status":"false_positive","evidence":"a.py:1 caller validates input before call; pytest -q passed"}]}
+{"verdict":"pass","round":2,"scope":"x","blockers":0,"nits":0,"findings":[],"previous":[{"ref":"P1","status":"false_positive","evidence":"a.py:2 guard already enabled"}]}
 EOF
 rm -f "$FAKE_CODEX_COUNT"
-FAKE_CODEX_SEQ_DIR="$TMP/fcseq_fp" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1 || true
-out="$(FAKE_CODEX_SEQ_DIR="$TMP/fcseq_fp" "$WORKKIT/bin/codex-review" --json 2>/dev/null)"; rc=$?
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_fp" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-guard" --json >/dev/null 2>&1 || true
+out="$(FAKE_CODEX_SEQ_DIR="$TMP/fcseq_fp" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-guard" --json 2>/dev/null)"; rc=$?
 assert_rc "$rc" 0 "候选未变但提供可核验误报反证允许关闭"
 if printf '%s' "$out" | jq -e '.verdict=="pass" and .previous[0].status=="false_positive"' >/dev/null 2>&1; then ok "误报反证保留在 previous 中"; else bad "误报输出异常：$out"; fi
 
@@ -363,7 +368,10 @@ printf 'DUMMY_TOKEN=fixture-secret-marker-999\n' >.env
 python3 -c 'open("blob.bin","wb").write(b"\x00\x01\x02\x03binarydata")'
 rm -f "$FAKE_CODEX_COUNT"
 out="$("$WORKKIT/bin/codex-review" --json 2>"$TMP/sb.err")"; rc=$?
-assert_rc "$rc" 0 "含 .env 与二进制文件的改动可审查"
+assert_rc "$rc" 2 "含 .env 与二进制文件的改动需独立核对"
+if jq -e '.verdict=="needs_check" and (.needs_check|length)==2' <<<"$out" >/dev/null; then
+  ok "脱敏和二进制文件各有待核项"
+else bad "待核项缺失：$out"; fi
 sb_log="$(jq -r '.[].log_dir' "$SB/.git/agent-kit/review-state.json")"
 assert_contains "$(cat "$sb_log/files.txt")" ".env" ".env 保留在审查文件清单中"
 assert_not_contains "$(cat "$sb_log/diff.patch")" "fixture-secret-marker-999" ".env 凭据内容已从补丁脱敏"
@@ -397,6 +405,11 @@ FAKE_CODEX_SEQ_DIR="$TMP/fcseq_bl" "$WORKKIT/bin/codex-review" --json >/dev/null
 FAKE_CODEX_SEQ_DIR="$TMP/fcseq_bl" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; rc=$?
 assert_rc "$rc" 2 "空白修复证据拒绝且不覆盖旧阻断"
 
+cat >"$TMP/check-value" <<'EOF'
+#!/usr/bin/env bash
+grep -qx x=3 a.py
+EOF
+chmod +x "$TMP/check-value"
 CY="$(new_repo)"; cd "$CY"; printf 'x=2\n' >a.py
 rm -rf "$TMP/fcseq_cy"; mkdir -p "$TMP/fcseq_cy"
 cp "$TMP/fcseq/1.payload" "$TMP/fcseq_cy/1.payload"
@@ -406,12 +419,12 @@ EOF
 cp "$TMP/fcseq/1.payload" "$TMP/fcseq_cy/3.payload"
 cp "$TMP/fcseq/1.payload" "$TMP/fcseq_cy/4.payload"
 rm -f "$FAKE_CODEX_COUNT"
-FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; r1=$?
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-value" --json >/dev/null 2>&1; r1=$?
 printf 'x=3\n' >a.py
-FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; r2=$?
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-value" --json >/dev/null 2>&1; r2=$?
 printf 'x=4\n' >a.py
-FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; r3=$?
-FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --json >/dev/null 2>&1; r4=$?
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-value" --json >/dev/null 2>&1; r3=$?
+FAKE_CODEX_SEQ_DIR="$TMP/fcseq_cy" "$WORKKIT/bin/codex-review" --repro-check "$TMP/check-value" --json >/dev/null 2>&1; r4=$?
 assert_eq "$r1,$r2,$r3,$r4" "4,0,4,5" "两周期独立计数且退出序为 4,0,4,5"
 assert_eq "$(jq -r '.[].verdict' "$CY/.git/agent-kit/review-state.json")" "block" "周期二阻断不被周期一 pass 覆盖"
 assert_eq "$(jq -r '.[].archive | length' "$CY/.git/agent-kit/review-state.json")" "1" "周期一已只读归档"
@@ -849,7 +862,7 @@ assert_rc "$rc" 0 "显式 --allow-source-change 允许跨来源更新"
 # ===========================================================================
 section "install.sh 纯预览与 PATH 选择"
 IK="$TMP/instkit"; mkdir -p "$IK"
-cp -a "$WORKKIT/bin" "$WORKKIT/rules" "$WORKKIT/skills" "$WORKKIT/templates" "$WORKKIT/schemas" "$WORKKIT/models.env.example" "$WORKKIT/install.sh" "$WORKKIT/lib.sh" "$IK/"
+cp -a "$WORKKIT/README.md" "$WORKKIT/docs" "$WORKKIT/bin" "$WORKKIT/rules" "$WORKKIT/skills" "$WORKKIT/templates" "$WORKKIT/schemas" "$WORKKIT/models.env.example" "$WORKKIT/install.sh" "$WORKKIT/lib.sh" "$IK/"
 sed -i 's/^AK_WORKER_BACKEND=.*/AK_WORKER_BACKEND="direct"/' "$IK/models.env.example"
 rm -f "$HOME_DIR/.bashrc"
 rc=0; AGENT_KIT="$IK" PATH="$BIN:/usr/bin:/bin" bash "$IK/install.sh" --dry-run --with-path >"$TMP/inst-dry.out" 2>&1 || rc=$?
@@ -957,6 +970,8 @@ rc=0; "$WORKKIT/bin/orca-worker" --run runB --task nonexistent --raw "目标：x
 assert_rc "$rc" 2 "跨 Run 无效 Task 预检失败返回 2"
 assert_eq "$(jq -r '.current' "$FAKE_ORCA_STATE")" "runA" "预检失败不切换会话当前 Run 绑定"
 
+# 上一个服务夹具留下了未对账的工作树预留，独立启动用新树。
+cd "$(new_repo)"
 rc=0; "$WORKKIT/bin/orca-worker" --current --no-brief --raw "目标：a
 判定：pytest -q 全过" >/dev/null 2>&1 || rc=$?
 assert_rc "$rc" 0 "--no-brief 退出码为 0"
@@ -995,16 +1010,17 @@ EOF
 out="$("$WORKKIT/bin/orca-fanout" --run runA --create-only --json "$TF/p.conf" 2>"$TMP/fc.err")"; rc=$?
 assert_rc "$rc" 0 "fanout --create-only 建图"
 tid="$(printf '%s' "$out" | jq -r '.tasks.one.taskId')"
-spec_text="$(bash -c '. "$AGENT_KIT/lib.sh"; ak_worker_spec "$(cat "$1")" worker' _ "$TF/t.md")"
+spec_text="$(jq -r --arg tid "$tid" '.tasks.runA[$tid].spec' "$FAKE_ORCA_STATE")"
 rc=0; "$WORKKIT/bin/orca-worker" --task "$tid" --run runA --raw "错误 spec" >/dev/null 2>"$TMP/ow-task.err" || rc=$?
 assert_rc "$rc" 2 "已有 Task 摘要不一致拒绝"
-rc=0; "$WORKKIT/bin/orca-worker" --task "$tid" --run runA --raw "$spec_text" >/dev/null 2>"$TMP/ow-task2.err" || rc=$?
+rc=0; "$WORKKIT/bin/orca-worker" --task "$tid" --current --run runA --raw "$spec_text" >/dev/null 2>"$TMP/ow-task2.err" || rc=$?
 assert_rc "$rc" 0 "已有 Task 摘要一致可启动"
 # 重派：分开测同任务恢复、跨任务拒绝、活性缺失拒绝、旧进程存活拒绝（拒绝时确认未发 worker-start）
-write_fake_orca_state "$(jq -c --arg tid "$tid" 'del(.workers.runA[0]) | .workers.runA += [{"dispatchId":"dold","runId":"runA","taskId":$tid,"state":"failed","liveness":"exited","workspace":"'$R'","agent":"codex","model":"m","effort":"high"}]' "$FAKE_ORCA_STATE")"
-rc=0; "$WORKKIT/bin/orca-worker" --task "$tid" --retry-of dold --run runA --raw "$spec_text" >"$TMP/ow-retry.out" 2>"$TMP/ow-retry.err" || rc=$?
+old_dispatch="$(jq -r '.workers.runA[-1].dispatchId' "$FAKE_ORCA_STATE")"
+write_fake_orca_state "$(jq -c '.workers.runA[-1] |= (.state="failed" | .liveness="exited")' "$FAKE_ORCA_STATE")"
+rc=0; "$WORKKIT/bin/orca-worker" --task "$tid" --retry-of "$old_dispatch" --run runA --raw "$spec_text" >"$TMP/ow-retry.out" 2>"$TMP/ow-retry.err" || rc=$?
 assert_rc "$rc" 0 "同一任务已退出旧 Dispatch 重派成功"
-if jq -e '.workers.runA[-1].workspace == "'"$R"'" and (.sends|length)>=1' "$FAKE_ORCA_STATE" >/dev/null 2>&1; then
+if jq -e '.workers.runA[-1].workspace == "'"$CRF"'" and (.sends|length)>=1' "$FAKE_ORCA_STATE" >/dev/null 2>&1; then
   ok "重派沿用原工作树并发送续跑说明"
 else bad "重派工作树或续跑说明异常：$(jq -c '.workers.runA[-1], .sends[-1]' "$FAKE_ORCA_STATE")"; fi
 
@@ -1193,6 +1209,8 @@ else bad "有效验收放行异常：$out"; fi
 if jq -e '.workers.run1[-1] | .agent=="antigravity"' "$FAKE_ORCA_STATE" >/dev/null 2>&1; then ok "frontend 槽位派给 Antigravity"; else bad "frontend agent 异常"; fi
 
 # 报告类依赖（:reported）：负结果报告可放行 :reported 下游，同时阻拦 :accepted 下游
+# 新的模拟服务会从 run1/t2 开始重新编号，给它独立的项目身份。
+R="$(new_repo)"; cd "$R"
 PR="$(mktemp -d "$TMP/plan-rep.XXXXXX")"
 printf '目标：实验\n判定：pytest -q 全过\n' >"$PR/exp.md"
 printf '目标：写负结果报告\n判定：pytest -q 全过\n' >"$PR/report.md"

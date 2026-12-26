@@ -3,8 +3,8 @@
   "properties": {
     "verdict": {
       "type": "string",
-      "enum": ["pass", "block"],
-      "description": "pass when there is no BLOCKER and every previous BLOCKER finding is verified closed; block otherwise"
+      "enum": ["pass", "block", "needs_check"],
+      "description": "pass only when no BLOCKER or material uncertainty remains; needs_check when independent verification is pending"
     },
     "round": {
       "type": "integer",
@@ -23,6 +23,11 @@
       "type": "integer",
       "minimum": 0,
       "description": "number of NIT findings"
+    },
+    "needs_check": {
+      "type": "array",
+      "description": "Material uncertainties requiring independent verification, including in the first round. Empty if none.",
+      "items": {"type": "string", "minLength": 1}
     },
     "findings": {
       "type": "array",
@@ -92,6 +97,6 @@
       }
     }
   },
-  "required": ["verdict", "round", "scope", "blockers", "nits", "findings", "previous"],
+  "required": ["verdict", "round", "scope", "blockers", "nits", "findings", "previous", "needs_check"],
   "additionalProperties": false
 }

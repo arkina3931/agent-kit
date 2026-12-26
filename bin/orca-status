@@ -127,10 +127,11 @@ if [ "$MAIL" -eq 1 ]; then
   # --peek 是必须的：check 默认语义是取走并标记已处理，会消费掉未读消息；
   # Orca 一旦认为消息已处理，就不会再唤醒主控。监控视图只观察，不消费邮箱。
   mail_raw="$(orca_json orchestration check --peek --run "$RUN" \
-    --types worker_done,escalation,decision_gate,question 2>/dev/null || true)"
-  if ! ak_orca_check_list_response "$mail_raw" "messages"; then
+    --types worker_done,escalation,decision_gate,question 2>/dev/null)"
+  mail_rc=$?
+  if [ "$mail_rc" -ne 0 ] || ! ak_orca_check_list_response "$mail_raw" "messages"; then
     mail_ok=0
-    mail_err="$(ak_orca_error "$mail_raw")"
+    mail_err="未读消息状态未知（check exit $mail_rc，未取得可靠列表）"
   fi
 fi
 
@@ -142,7 +143,7 @@ if [ "$JSON_OUT" -eq 1 ]; then
       --argjson gates "$(printf '%s' "$gates_raw" | jq '.result.gates // []')" \
       --argjson mail_ok "$mail_ok" \
       --arg mail_err "$mail_err" \
-      --argjson mail_msgs "$(printf '%s' "$mail_raw" | jq '.result.messages // []' 2>/dev/null || echo '[]')" \
+      --argjson mail_msgs "$(if [ "$mail_ok" -eq 1 ]; then jq '.result.messages' <<<"$mail_raw"; else printf null; fi)" \
       '{run:$run, runSource:$source, tasks:$tasks, workers:$workers, gates:$gates,
         mail:{ok:($mail_ok == 1), messages:$mail_msgs, error:$mail_err}}'
     [ "$mail_ok" -eq 1 ] || exit 2

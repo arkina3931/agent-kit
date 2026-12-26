@@ -231,7 +231,8 @@ ak_orca_bound_run() {
 ak_orca_check_list_response() { # <raw_json> <field_name>
   local raw="$1" field="$2"
   printf '%s' "$raw" | jq -e --arg f "$field" \
-    '.ok == true and (.result | type == "object") and (.result | has($f)) and (.result[$f] | type == "array")' \
+    '.ok == true and (.result | type == "object") and (.result | has($f)) and (.result[$f] | type == "array")
+      and ((.nextCursor // "") == "") and ((.result.nextCursor // "") == "")' \
     >/dev/null 2>&1
 }
 
@@ -272,40 +273,232 @@ ak_pid_alive() { # <pid> [owner_host]
   return 0
 }
 
-# 判断相对路径是否属于常见凭据/密钥文件（示例模板除外）。
-ak_is_secret_path() { # <repo_rel_path>
-  local p="$1" base lower
-  base="${p##*/}"
-  lower="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
-  case "$lower" in
-    .env.example|.env.sample|.env.template|.env.dist|*.example|*.sample|*.template)
-      return 1 ;;
-  esac
-  if printf '%s' "$p" | grep -Eiq '(^|/)\.env(\.[^/]+)?$|(^|/)(id_rsa|id_ed25519|id_ecdsa|id_dsa)(\.[^/]+)?$|(^|/)(credentials|secrets?)\.(json|ya?ml|toml|env|ini|conf)$|\.(pem|key|p12|pfx|jks)$'; then
-    return 0
-  fi
-  return 1
+# 所有读取入口共享同一份路径规则。由脚本直接提供，不从项目配置或调用环境执行源码。
+ak_secret_policy_py() {
+  cat <<'PY'
+import re
+def is_secret(rel):
+    parts = str(rel).lower().replace("\\", "/").split("/")
+    if any(x in {".ssh", ".aws", ".gnupg", ".kube", ".docker", ".secrets"} for x in parts):
+        return True
+    name = parts[-1]
+    if name in {".env.example", ".env.sample", ".env.template", ".env.dist"}:
+        return False
+    return bool(re.fullmatch(
+        r"(?:\.env(?:\..*)?|\.netrc|\.npmrc|\.pypirc|\.git-credentials|"
+        r"id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|"
+        r"(?:credentials|secrets?)(?:\.(?:json|ya?ml|toml|env|ini|conf))?|"
+        r".*\.(?:pem|key|p12|pfx|jks))", name, re.S))
+PY
 }
 
-# 运行时 JSON Schema 校验（不依赖第三方包，直接用同一份 schema JSON 文件）。
-# 用法：ak_validate_json_schema <schema_file> <data_file>
+ak_is_secret_path() {
+  python3 -I -c "$(ak_secret_policy_py)
+import sys
+sys.exit(0 if is_secret(sys.argv[1]) else 1)" "$1"
+}
+
+# 计划内任务在执行端再次读取最新证据并原子消费逐动作许可。
+ak_verify_launch() { # <task-record> <run> <task> <retry-of>
+  "$AK_ROOT/bin/orca-accept" _launch "$@"
+}
+
+
+# 两个写入口共用。调用方持物理树锁，重派时另持 Task 锁并通过 fd 3、4 传入列表与旧派发。
+# direct 只传 tree，没有同树 Orca 预留时不访问 Orca 服务。
+ak_check_writer_chain() { # <tree> [run task retry limit project]
+  local cli
+  cli="$(ak_orca_bin || true)"
+  python3 -I - "$AK_ROOT/state/orca" "$cli" "$1" "${2:-}" "${3:-}" "${4:-}" "${5:-0}" "${6:-}" <<'PY'
+import json, os, subprocess, sys
+from functools import lru_cache
+from pathlib import Path
+
+state, orca, tree, run, task, retry, limit, project = sys.argv[1:]
+workers = json.load(open(3))["result"]["workers"]
+show = json.load(open(4)).get("result", {})
+old = show.get("worker") or show.get("dispatch") or show
+
+@lru_cache(maxsize=None)
+def root(path):
+    if not path:
+        return ""
+    ret = subprocess.run(["git","-C",path,"rev-parse","--show-toplevel"], capture_output=True)
+    return os.path.realpath(os.fsdecode(ret.stdout.rstrip(b"\n")) if ret.returncode == 0 else path)
+
+def exits(row):
+    flags = [row.get(k) for k in ("liveness", "stopReason") if row.get(k)]
+    return (row.get("state") in ("failed","succeeded","cancelled","canceled","abandoned","stopped","closed","completed")
+            and flags and all(v == "exited" for v in flags))
+
+def task_id(row):
+    return row.get("taskId") or row.get("task_id") or (row.get("taskIds") or [None])[0]
+
+def workspace(row):
+    return root(row.get("workspace") or row.get("workspacePath") or row.get("tree"))
+
+def require(test, message):
+    if not test:
+        sys.exit("orca-worker: " + message)
+
+def matches(row, did, tid, rid):
+    return (row.get("dispatchId")==did and task_id(row)==tid and
+            row.get("runId",row.get("run_id",rid))==rid)
+
+def check_old(row):
+    require(matches(row, retry, task, run) and exits(row) and workspace(row)==tree,
+            "旧尝试的归属、原工作树或明确退出证据不一致")
+
+if retry:
+    check_old(old)
+by_id = {}
+chain = {}
+for row in workers:
+    did = row.get("dispatchId")
+    require(did and did not in by_id, "Dispatch 列表缺失或重复 ID")
+    by_id[did] = row
+    if task and (task_id(row)==task or task in (row.get("taskIds") or [])):
+        require(retry and matches(row,did,task,run) and exits(row), "同任务有其他尝试或无明确退出证据")
+        if did == retry:
+            check_old(row)
+        chain[did] = row.get("retryOf")
+    elif tree and not exits(row):
+        require(workspace(row) and workspace(row)!=tree, "同一工作树存在未确认退出的写者")
+
+for folder in ("reservations", "retries"):
+    for path in (Path(state) / folder).glob("*.json"):
+        try:
+            rec = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            # 只有启动前已拒绝的预留会被撤回，核实不到时停止本次调用。
+            sys.exit("orca-worker: 预留列表已变化，稍后重新核对")
+        rid, tid = rec["runId"], rec["taskId"]
+        same_task = task and task==tid and run==rid and rec.get("project",project)==project
+        same_tree = tree and workspace(rec)==tree
+        if not same_task and not same_tree:
+            continue
+        did = rec.get("dispatchId") or rec.get("newDispatch")
+        require(did, "上次启动未确认，仍保留名额")
+        if rid == run:
+            row = by_id.get(did)
+        else:
+            # 另一 Run 也可能指向此树，仅按明确的 dispatchId 查证，不切换绑定。
+            require(orca, "未找到 Orca，无法确认同一工作树的旧写者已退出")
+            try:
+                res = subprocess.run([orca,"orchestration","worker-show","--dispatch",did,
+                                      "--environment","local","--json"], capture_output=True, timeout=30, check=True)
+                doc = json.loads(res.stdout)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                sys.exit("orca-worker: 无法核实旧写者状态，先按原 Dispatch 对账")
+            require(doc.get("ok") is True, "跨 Run 工作树归属未知")
+            row = doc["result"]
+            row = row.get("worker") or row.get("dispatch") or row
+        require(row and matches(row,did,tid or None,rid) and exits(row), "存在未确认退出的本地预留")
+        if same_task:
+            require(did in chain and (not rec.get("workspace") or workspace(rec)==workspace(row)),
+                    "尝试链或原树与本地回执不一致")
+            parent = rec.get("retryOf") or None
+            require(not chain[did] or chain[did]==parent, "重派父级与本地回执不一致")
+            chain[did] = parent
+
+if retry:
+    require(len(chain) <= int(limit), "已达重派上限")
+    cursor = retry
+    while cursor:
+        require(cursor in chain, "尝试链不完整或成环")
+        cursor = chain.pop(cursor)
+    require(not chain, "目标不是唯一末次尝试")
+PY
+}
+
+# 只接受这里实现的 Schema 子集。省略 data_file 时仅预检定义，含所有未命中的分支。
+# 用法：ak_validate_json_schema <schema_file> [data_file]
 ak_validate_json_schema() {
-  local schema_file="$1" data_file="$2"
+  local schema_file="$1" data_file="${2:-}"
   command -v python3 >/dev/null 2>&1 || { printf '缺少 python3，无法校验 JSON Schema\n' >&2; return 2; }
-  python3 - "$schema_file" "$data_file" <<'PY'
+  python3 -I - "$schema_file" "$data_file" <<'PY'
 import json, re, sys
+from decimal import Decimal
+
+def invalid_number(s):
+    raise ValueError("非法 JSON 数值")
+
+def distinct_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("JSON 对象含重复键")
+    return obj
+
+def load(f):
+    return json.load(f, object_pairs_hook=distinct_keys, parse_constant=invalid_number, parse_float=Decimal)
+
+types = {"object", "array", "string", "boolean", "integer", "number", "null"}
+keywords = set("""type title description const enum minLength maxLength pattern minimum maximum
+                  properties required additionalProperties minItems maxItems uniqueItems items
+                  allOf anyOf oneOf""".split())
+
+def check_schema(s):
+    if not isinstance(s, dict):
+        raise ValueError("此处只支持对象形式的 schema")
+    unsupported = s.keys() - keywords
+    if unsupported:
+        raise ValueError("不支持的 schema 关键字 " + ", ".join(sorted(unsupported)))
+    for k, v in s.items():
+        if k == "type":
+            names = v if isinstance(v, list) else [v]
+            if not names or any(t not in types for t in names) or len(set(names)) != len(names):
+                raise ValueError("不支持的 type")
+        if k in ("minLength", "maxLength", "minItems", "maxItems") and (type(v) is not int or v < 0):
+            raise ValueError(k + " 必须是非负整数")
+        if k in ("minimum", "maximum") and type(v) not in (int, Decimal):
+            raise ValueError(k + " 必须是数字")
+        if k in ("pattern", "title", "description") and not isinstance(v, str):
+            raise ValueError(k + " 必须是字符串")
+        if k == "pattern":
+            re.compile(v)
+        if k == "uniqueItems" and type(v) is not bool:
+            raise ValueError("uniqueItems 必须是布尔值")
+        if k == "required" and (not isinstance(v, list) or not all(isinstance(x, str) for x in v)
+                                or len(v) != len(set(v))):
+            raise ValueError("required 必须是无重复字符串数组")
+        if k == "properties":
+            if not isinstance(v, dict):
+                raise ValueError("properties 必须是对象")
+            for sub in v.values():
+                check_schema(sub)
+        if k == "items" or (k == "additionalProperties" and type(v) is not bool):
+            check_schema(v)
+        if k in ("enum", "oneOf", "allOf", "anyOf"):
+            if not isinstance(v, list) or not v:
+                raise ValueError(k + " 必须是非空数组")
+            if k != "enum":
+                for sub in v:
+                    check_schema(sub)
+
+def equal(a, b):
+    if type(a) is bool or type(b) is bool:
+        return a is b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(equal(a[k], b[k]) for k in a)
+    return a == b
 
 schema_path, data_path = sys.argv[1], sys.argv[2]
 try:
     with open(schema_path, "r", encoding="utf-8") as f:
-        schema = json.load(f)
+        schema = load(f)
+    check_schema(schema)
 except Exception as exc:
-    sys.stderr.write(f"schema 读取失败: {exc}\n")
+    sys.stderr.write(f"schema 定义无效: {exc}\n")
     sys.exit(2)
+
+if not data_path:
+    sys.exit(0)
 
 try:
     with open(data_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
+        data = load(f)
 except Exception as exc:
     sys.stderr.write(f"JSON 解析失败: {exc}\n")
     sys.exit(1)
@@ -320,16 +513,14 @@ def type_ok(val, expected):
     if expected == "boolean":
         return isinstance(val, bool)
     if expected == "integer":
-        return isinstance(val, int) and not isinstance(val, bool)
+        return type(val) is int or (isinstance(val, Decimal) and val == val.to_integral_value())
     if expected == "number":
-        return isinstance(val, (int, float)) and not isinstance(val, bool)
+        return type(val) in (int, Decimal)
     if expected == "null":
         return val is None
-    return True
+    return False
 
 def validate(val, sch, path="$"):
-    if not isinstance(sch, dict):
-        return []
     errs = []
     if "type" in sch:
         t = sch["type"]
@@ -337,10 +528,10 @@ def validate(val, sch, path="$"):
         if not any(type_ok(val, x) for x in allowed):
             errs.append(f"{path}: 类型不符，期望 {t}")
             return errs
-    if "const" in sch and val != sch["const"]:
-        errs.append(f"{path}: 值不等于常量 {sch['const']!r}")
-    if "enum" in sch and val not in sch["enum"]:
-        errs.append(f"{path}: 值 {val!r} 不在允许集合 {sch['enum']!r}")
+    if "const" in sch and not equal(val, sch["const"]):
+        errs.append(f"{path}: 值不等于指定常量")
+    if "enum" in sch and not any(equal(val, allowed) for allowed in sch["enum"]):
+        errs.append(f"{path}: 值不在允许集合")
     if isinstance(val, str):
         if "minLength" in sch and len(val) < sch["minLength"]:
             errs.append(f"{path}: 字符串长度小于 {sch['minLength']}")
@@ -348,7 +539,7 @@ def validate(val, sch, path="$"):
             errs.append(f"{path}: 字符串长度大于 {sch['maxLength']}")
         if "pattern" in sch and not re.search(sch["pattern"], val):
             errs.append(f"{path}: 不匹配正则 {sch['pattern']}")
-    if isinstance(val, (int, float)) and not isinstance(val, bool):
+    if type(val) in (int, Decimal):
         if "minimum" in sch and val < sch["minimum"]:
             errs.append(f"{path}: 小于最小值 {sch['minimum']}")
         if "maximum" in sch and val > sch["maximum"]:
@@ -374,7 +565,7 @@ def validate(val, sch, path="$"):
         if sch.get("uniqueItems"):
             seen = []
             for item in val:
-                if item in seen:
+                if any(equal(item, prior) for prior in seen):
                     errs.append(f"{path}: 数组含重复项")
                     break
                 seen.append(item)

@@ -12,7 +12,10 @@
 #   - 只有 worker-start 返回完整合法回执（含 dispatchId、一致的 runId/taskId）后才更新本地缓存，
 #     并同时记录 requested 与 effective 参数。若切换 Run 后启动失败，尝试恢复原绑定并核对。
 #   - 重派（--retry-of）必须同时核对旧 Dispatch 属于同一 Run 与同一 Task、具备明确退出证据
-#     （liveness=exited 或 stopReason=exited），且不超过重试熔断上限；活性缺失绝不当作已退出。
+#     （liveness 和 stopReason 至少一项为 exited 且无冲突），且是整条尝试链的唯一末端。
+#   - worker-show 与 worker-list 都要确认退出。原任务、工作树或后继不明时先对账。
+#     direct 正在同一树写入时同样暂停，最多重派三次。状态保存在 state/orca/{reservations,retries}。
+#   - 启动前预留名额。丢回执时阻止同 Task / 工作树自动重试，保留预留记录供核对。
 #
 # 用法：
 #   orca-worker [选项] "<任务>"
@@ -37,7 +40,7 @@
 #   --parent <task_id>  新 Task 的父 Task，用于分组
 #   --base-branch <ref> 新工作树的起点，赛马时几条线必须同一个 ref
 #   --keep-open         跑完后保留 worker 会话（用户还要接着聊时才用）
-#   --resume <dispatch> 给已有 worker 追加任务；可能返回新的 dispatch ID
+#   --resume <dispatch> 给已核实活跃的普通 worker 追加任务；需单独许可的动作禁止追加
 #   --read <dispatch>   读取该 worker 的最近输出
 #   --no-brief          不写简报文件，但仍保留必要的角色与边界约束并直接作为 spec 传入
 #   --raw               只打印 worker-start 的原始 JSON（诊断走 stderr）
@@ -46,12 +49,14 @@
 # 退出码：0 成功；1 参数或配置错误；2 Orca 调用失败/回执不完整/归属不符/需要先对账。
 
 set -uo pipefail
+umask 077
 
 KIT="${AGENT_KIT:-$HOME/.agent-kit}"
 STATE="$KIT/state/orca"
 RUN_DIR="$STATE/runs"
 TASK_DIR="$STATE/tasks"
 RETRY_DIR="$STATE/retries"
+RESERVATIONS="$STATE/reservations"
 AK_PROG="orca-worker"
 MAX_RETRIES=3
 RETENTION_DAYS="${AK_ORCA_LOG_RETENTION_DAYS:-14}"
@@ -134,10 +139,34 @@ fi
 
 ak_load_models
 
+external_task_ok() {
+  jq -e '(.spec | type=="string" and length>0 and (contains("AK-INTENT") | not)) and
+    ((.deps // .dependencies // []) == [])' >/dev/null
+}
+
 # ---- 追加消息 --------------------------------------------------------------
 if [ -n "$RESUME" ]; then
   [ $# -eq 1 ] || die "用法：orca-worker --resume <dispatch_id> \"<追加>\""
   MSG="$1"
+  # send 可产生新 Dispatch。不可借此重开已退出的写者，或追加执行一次性授权动作。
+  show="$(orca_call 30 orchestration worker-show --dispatch "$RESUME")" || fail_orca "无法核实追加目标"
+  target="$(jq -ec --arg d "$RESUME" 'select(.ok==true) | .result | (.worker // .dispatch // .)
+    | select(.dispatchId==$d and .liveness=="live" and (.stopReason // "")==""
+        and (.state=="running" or .state=="dispatched" or .state=="active"))' <<<"$show")" \
+    || fail_orca "只允许追加到已核实的活跃 Dispatch"
+  target_id="$(jq -r '.taskId // .task_id // .taskIds[0] // empty' <<<"$target")"
+  if [ -n "$target_id" ]; then
+    [[ "$target_id" =~ ^[A-Za-z0-9_-][A-Za-z0-9_.:-]*$ ]] || fail_orca "无法确认追加任务身份"
+    if [ -f "$TASK_DIR/$target_id.json" ]; then
+      jq -e --argjson w "$target" '.taskId==$w.taskId and .runId==$w.runId and .requiresApproval==false' \
+        "$TASK_DIR/$target_id.json" >/dev/null || fail_orca "需独立许可或身份不明的任务禁止直接追加"
+    else
+      target_run="$(jq -er '.runId | select(type=="string" and length>0)' <<<"$target")" || fail_orca "追加目标缺 Run"
+      tl="$(orca_call 60 orchestration task-list --run "$target_run" --full)" || fail_orca "查询追加目标失败"
+      jq -ec --arg id "$target_id" 'select(.ok==true) | [.result.tasks[] | select((.id // .taskId)==$id)]
+        | select(length==1) | .[0]' <<<"$tl" | external_task_ok || fail_orca "任务归属不明，拒绝直接追加"
+    fi
+  fi
   mkdir -p "$STATE" 2>/dev/null || fail_orca "建不了状态目录：$STATE"
   chmod 700 "$STATE" 2>/dev/null || true
   run_id="$(fresh_name)"
@@ -301,42 +330,38 @@ else
   fi
 fi
 
-# ---- 预检已有 Task：核对 ID / Run / 本地摘要或远端简报（纯只读） -----------
+# ---- 预检已有 Task：远端说明、Run 和本地记录须同时相符 -------------------
 task_args=()
 brief=""
+rec_file=""
+project="$(ak_worktree_root "$PWD" || pwd -P)"
+mkdir -p "$STATE/locks" "$RESERVATIONS" || fail_orca "建不了派工锁或预留目录"
 if [ -n "$TASK_ID" ]; then
-  [ -n "$RUN" ] || fail_orca "挂 --task 需要先能定位 Run（有当前绑定或显式 --run），否则无法核对归属"
-  mkdir -p "$TASK_DIR" 2>/dev/null || fail_orca "建不了 Task 状态目录：$TASK_DIR"
-  chmod 700 "$TASK_DIR" 2>/dev/null || true
-  tl="$(orca_call 60 orchestration task-list --run "$RUN")"
-  if [ $? -ne 0 ] || ! ak_orca_check_list_response "$tl" "tasks"; then
-    fail_orca "读不到合法的 Task 列表，无法核对 Task $TASK_ID：$(ak_orca_error "$tl")"
+  [ -n "$RUN" ] || fail_orca "挂 --task 需要先定位 Run，无法核实归属"
+  [[ "$TASK_ID" =~ ^[A-Za-z0-9_-][A-Za-z0-9_.:-]*$ ]] || fail_orca "Task 身份非法"
+  key="$(printf '%s\0%s' "$RUN" "$TASK_ID" | sha256sum | cut -d' ' -f1)"
+  exec 5>>"$STATE/locks/task-$key.lock" || fail_orca "打不开任务锁"
+  flock -n 5 || fail_orca "同一 Task 正在派发，先核对当前尝试"
+
+  tl="$(orca_call 60 orchestration task-list --run "$RUN" --full)" || fail_orca "查询任务失败"
+  ak_orca_check_list_response "$tl" tasks || fail_orca "无法确认 Run $RUN 的 Task 列表"
+  remote_task="$(jq -ec --arg id "$TASK_ID" --arg run "$RUN" --arg msg "$MSG" '
+    [.result.tasks[] | select((.id // .taskId) == $id)] | select(length == 1) | .[0]
+    | select((.runId // $run)==$run and .spec==$msg and (.spec | length)>0)' <<<"$tl")" \
+    || fail_orca "Task $TASK_ID 归属或远端 spec 缺失、不唯一或与本次说明不同，先对账"
+  if [ -z "$RETRY_OF" ]; then
+    jq -e '.status=="ready"' <<<"$remote_task" >/dev/null || fail_orca "Task 尚未就绪"
   fi
-  remote_task="$(printf '%s' "$tl" | jq -c --arg id "$TASK_ID" '[.result.tasks[] | select((.id // .taskId // "") == $id)][0] // empty' 2>/dev/null)"
-  if [ -z "$remote_task" ]; then
-    fail_orca "Task $TASK_ID 不在 Run $RUN 里（或刚建好还没同步）；原 Run 绑定未改动，请先对账"
-  fi
-  rec_file="$TASK_DIR/$TASK_ID.json"
-  if [ -f "$rec_file" ]; then
-    rec_run="$(jq -r '.runId // empty' "$rec_file" 2>/dev/null)"
-    rec_sha="$(jq -r '.specSha256 // empty' "$rec_file" 2>/dev/null)"
-    [ "$rec_run" = "$RUN" ] || fail_orca "Task $TASK_ID 的记录属于 Run $rec_run，本次是 Run $RUN；拒绝错挂"
+  if [ -f "$TASK_DIR/$TASK_ID.json" ]; then
+    rec_file="$TASK_DIR/$TASK_ID.json"
     msg_sha="$(printf '%s' "$MSG" | sha256sum | cut -d' ' -f1)"
-    if [ -n "$rec_sha" ] && [ "$msg_sha" != "$rec_sha" ]; then
-      fail_orca "Task $TASK_ID 的 spec 与本地记录摘要不一致（可能传错/被改过），先对账，不启动"
-    fi
+    jq -e --arg id "$TASK_ID" --arg run "$RUN" --arg project "$project" --arg sha "$msg_sha" \
+      --argjson task "$remote_task" '
+      .taskId==$id and .runId==$run and .project==$project and .specSha256==$sha and .title==$task.title
+    ' "$rec_file" >/dev/null || fail_orca "Task $TASK_ID 的项目、Run、标题或摘要与本地记录不符"
   else
-    # 外部已存在的 Task（缺本机任务记录）：核对远端状态与最终简报，不能直接跳过检查
-    remote_status="$(printf '%s' "$remote_task" | jq -r '.status // empty' 2>/dev/null)"
-    remote_spec="$(printf '%s' "$remote_task" | jq -r '.spec // empty' 2>/dev/null)"
-    if [ -z "$RETRY_OF" ] && [ -n "$remote_status" ] && [ "$remote_status" != "ready" ]; then
-      fail_orca "外部 Task $TASK_ID 当前状态为 $remote_status（非 ready），且无本机任务记录；拒绝直接启动"
-    fi
-    if [ -n "$remote_spec" ]; then
-      ak_has_verdict "$remote_spec" || fail_orca "外部 Task $TASK_ID 的远端简报缺少合法「判定：」行，拒绝启动"
-    else
-      ak_has_verdict "$MSG" || fail_orca "外部 Task $TASK_ID 缺本机记录且远端未返回 spec，本地传入说明亦缺少「判定：」行，拒绝启动"
-    fi
+    external_task_ok <<<"$remote_task" || fail_orca "计划任务缺本地归属记录，拒绝直接启动"
+    ak_has_verdict "$MSG" || fail_orca "外部 Task 缺少合法「判定：」行"
   fi
   task_args+=(--task "$TASK_ID")
 else
@@ -344,133 +369,67 @@ else
   [ -n "$PARENT" ] && task_args+=(--parent "$PARENT")
 fi
 
-# ---- 预检重派：归属同一 Run+Task、进程明确退出、重试链未熔断、沿用原树 ----
 RETRY_TREE=""
 RETRY_HEAD=""
 RETRY_STATUS_SHA=""
 RETRY_STATUS_N=""
 old_workspace=""
+show="{}"
 if [ -n "$RETRY_OF" ]; then
   task_args+=(--retry-of "$RETRY_OF")
-  show="$(orca_call 30 orchestration worker-show --dispatch "$RETRY_OF")"
-  if [ $? -ne 0 ] || ! printf '%s' "$show" | jq -e '.ok == true and (.result | type == "object")' >/dev/null 2>&1; then
-    fail_orca "查不到旧 Dispatch $RETRY_OF 的状态，活性未知；不允许直接重派。先人工确认它已退出"
-  fi
-  old_liveness="$(printf '%s' "$show" | jq -r '.result.liveness // .result.worker.liveness // .result.dispatch.liveness // empty' 2>/dev/null)"
-  old_stop_reason="$(printf '%s' "$show" | jq -r '.result.stopReason // .result.worker.stopReason // .result.dispatch.stopReason // empty' 2>/dev/null)"
-  old_state="$(printf '%s' "$show" | jq -r '.result.state // .result.worker.state // .result.dispatch.state // empty' 2>/dev/null)"
-  old_task="$(printf '%s' "$show" | jq -r '.result.taskId // .result.worker.taskId // .result.dispatch.taskId // .result.task_id // empty' 2>/dev/null)"
-  old_run="$(printf '%s' "$show" | jq -r '.result.runId // .result.worker.runId // .result.dispatch.runId // .result.run_id // empty' 2>/dev/null)"
-  old_workspace="$(printf '%s' "$show" | jq -r '
-    [ .result.workspace?, .result.worker.workspace?, .result.dispatch.workspace?,
-      .result.workspacePath?, (.result | .. | objects | .workspace?) ]
-    | map(select(type=="string" and length>0)) | .[0] // empty' 2>/dev/null)"
-
-  # 1. 核对旧 Dispatch 归属：必须明确属于同一个 Task 和同一个 Run（禁止跨任务重派！）
-  if [ -z "$old_task" ]; then
-    fail_orca "旧 Dispatch $RETRY_OF 缺少 taskId 归属字段，无法确认属于 Task $TASK_ID；拒绝重派"
-  fi
-  if [ "$old_task" != "$TASK_ID" ]; then
-    fail_orca "旧 Dispatch $RETRY_OF 属于 Task $old_task，与目标 Task $TASK_ID 不一致；拒绝跨任务重派"
-  fi
-  if [ -n "$old_run" ]; then
-    [ "$old_run" = "$RUN" ] || fail_orca "旧 Dispatch $RETRY_OF 属于 Run $old_run，与目标 Run $RUN 不一致；拒绝跨 Run 重派"
-  else
-    # worker-show 未带 runId 时，查 worker-list --run "$RUN" 确认归属
-    wl_chk="$(orca_call 30 orchestration worker-list --run "$RUN")"
-    if [ $? -ne 0 ] || ! ak_orca_check_list_response "$wl_chk" "workers"; then
-      fail_orca "读不到 Run $RUN 的 worker 列表，无法核实旧 Dispatch $RETRY_OF 的 Run 归属；拒绝重派"
-    fi
-    if ! printf '%s' "$wl_chk" | jq -e --arg d "$RETRY_OF" '[.result.workers[] | select((.dispatchId // "") == $d)] | length > 0' >/dev/null 2>&1; then
-      fail_orca "旧 Dispatch $RETRY_OF 不在 Run $RUN 中；拒绝跨 Run 重派"
-    fi
-  fi
-
-  # 2. 区分任务终态与进程存活：必须有明确退出证据（liveness=exited 或 stopReason=exited）！
-  #    活性字段缺失时绝不凭 failed/succeeded 等任务终态推断进程已退出。
-  if [ "$old_liveness" != "exited" ] && [ "$old_stop_reason" != "exited" ]; then
-    fail_orca "旧 Dispatch $RETRY_OF 缺少进程已退出的明确证据（liveness=${old_liveness:-缺失}, stopReason=${old_stop_reason:-缺失}, state=${old_state:-缺失}）；原进程可能仍在运行，先 worker-show 核实，拒绝重派"
-  fi
-  case "$old_state" in
-    running|dispatched|active|ready)
-      fail_orca "旧 Dispatch $RETRY_OF 状态仍为 $old_state（与退出态矛盾），先人工核实，拒绝重派" ;;
-  esac
-
-  # 3. 核对重试链熔断上限
-  if [ -d "$RETRY_DIR" ]; then
-    prior_retries="$(python3 - "$RETRY_DIR" "$RUN" "$TASK_ID" <<'PY'
-import glob, json, os, sys
-rdir, run_id, task_id = sys.argv[1:4]
-cnt = 0
-for p in glob.glob(os.path.join(rdir, "*.json")):
-    try:
-        d = json.load(open(p, "r", encoding="utf-8"))
-        if d.get("runId") == run_id and d.get("taskId") == task_id:
-            cnt += 1
-    except Exception:
-        pass
-print(cnt)
-PY
-)"
-    if [ "${prior_retries:-0}" -ge "$MAX_RETRIES" ]; then
-      fail_orca "Task $TASK_ID（Run $RUN）已重派 $prior_retries 次，达到熔断上限（$MAX_RETRIES）；不再自动重派，请交用户处理"
-    fi
-  fi
-
-  # 4. 沿用原工作树
-  if [ -z "$AT_PATH" ] && [ "$CURRENT" -eq 0 ]; then
-    if [ -n "$old_workspace" ] && [ -d "$old_workspace" ]; then
-      AT_PATH="$old_workspace"
-      RETRY_TREE="$(cd "$AT_PATH" && pwd -P)"
-    else
-      die "重派需要 --at <原工作树> 或 --current：worker-show 没给出可用的原工作树（${old_workspace:-空}），
-  不会默认新建工作树丢掉原树里的未提交工作。"
-    fi
-  fi
-  if [ -n "$AT_PATH" ] && [ -n "$old_workspace" ] && [ -d "$old_workspace" ]; then
-    at_real="$(cd "$AT_PATH" && pwd -P)"
-    old_real="$(cd "$old_workspace" && pwd -P)"
-    if [ "$at_real" != "$old_real" ]; then
-      die "重派应沿用原工作树 $old_real，--at 指向了 $at_real；确认要换树时请单独说明，不默认替换"
-    fi
+  show="$(orca_call 30 orchestration worker-show --dispatch "$RETRY_OF")" || fail_orca "查不到旧 Dispatch 的状态"
+  old_workspace="$(jq -er 'select(.ok==true) | .result | (.worker // .dispatch // .)
+    | (.workspace // .workspacePath) | select(type=="string" and length>0)' <<<"$show")" \
+    || fail_orca "缺少可核实的原工作树"
+  [ -d "$old_workspace" ] || fail_orca "原工作树不可读，拒绝重派"
+  if [ "$CURRENT" -eq 0 ] && [ -z "$AT_PATH" ]; then
+    AT_PATH="$old_workspace"
   fi
 fi
 
 # ---- 工作树参数预检 --------------------------------------------------------
 if [ -n "$AT_PATH" ]; then
+  [ "$CURRENT" -eq 0 ] || die "--at 与 --current 互斥"
   [ -d "$AT_PATH" ] || die "--at 指定的工作树不存在：$AT_PATH"
   AT_PATH="$(cd "$AT_PATH" && pwd -P)"
   wt_args=(--worktree "path:$AT_PATH")
   [ -n "$BASE_BRANCH" ] && die "--at 是在已有工作树里续跑，--base-branch 用不上"
   [ -n "$NAME" ] && die "--at 是在已有工作树里续跑，--name 用不上"
-  [ -z "$RETRY_TREE" ] && RETRY_TREE="$AT_PATH"
-  if [ -n "$RETRY_OF" ]; then
-    RETRY_HEAD="$(git -C "$AT_PATH" rev-parse HEAD 2>/dev/null || echo unknown)"
-    RETRY_STATUS_N="$(git -C "$AT_PATH" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
-    RETRY_STATUS_SHA="$(git -C "$AT_PATH" status --porcelain 2>/dev/null | sha256sum | cut -d' ' -f1)"
-  fi
+  RETRY_TREE="$AT_PATH"
 elif [ "$CURRENT" -eq 1 ]; then
   wt_args=(--worktree current)
   [ -n "$BASE_BRANCH" ] && die "--base-branch 只对新建工作树有效，--current 下没有起点可选"
-  if [ -n "$RETRY_OF" ]; then
-    cur_real="$(pwd -P)"
-    if [ -n "$old_workspace" ] && [ -d "$old_workspace" ]; then
-      old_real="$(cd "$old_workspace" && pwd -P)"
-      [ "$cur_real" = "$old_real" ] || fail_orca "重派 --current 必须在原工作树 $old_real 里；当前是 $cur_real"
-    else
-      die "重派用 --current 但 worker-show 没给出原工作树，无法确认是同一棵树"
-    fi
-    RETRY_TREE="$cur_real"
-    RETRY_HEAD="$(git -C "$cur_real" rev-parse HEAD 2>/dev/null || echo unknown)"
-    RETRY_STATUS_N="$(git -C "$cur_real" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
-    RETRY_STATUS_SHA="$(git -C "$cur_real" status --porcelain 2>/dev/null | sha256sum | cut -d' ' -f1)"
-  fi
+  RETRY_TREE="$(pwd -P)"
 else
-  [ -n "$RETRY_OF" ] && die "重派应通过 --at 沿用原工作树（上面的检查未通过），不新建工作树"
   [ -n "$NAME" ] || NAME="$(printf '%s' "$TITLE" | tr -cs '[:alnum:]' '-' | cut -c1-32 | sed 's/^-//; s/-$//')"
   [ -n "$NAME" ] || NAME="task-$(fresh_name)"
   wt_args=(--worktree new-child --name "$NAME")
   [ -n "$BASE_BRANCH" ] && wt_args+=(--base-branch "$BASE_BRANCH")
+fi
+
+if [ -n "$RETRY_TREE" ]; then
+  RETRY_TREE="$(ak_worktree_root "$RETRY_TREE" || printf '%s' "$RETRY_TREE")"
+  # 与 codex-worker 的直接写入共用同一把 Git 工作树锁。
+  key="$(ak_worktree_lock_key "$RETRY_TREE")" || key="$(printf '%s' "$RETRY_TREE" | sha1sum | cut -c1-12)"
+  mkdir -p "$KIT/state/codex/locks" || fail_orca "建不了工作树锁目录"
+  exec 6>>"$KIT/state/codex/locks/$key.lock" || fail_orca "打不开工作树锁"
+  flock -n 6 || fail_orca "原工作树正在派发，拒绝并发重派"
+fi
+if [ -n "$RETRY_OF" ]; then
+  RETRY_HEAD="$(git -C "$RETRY_TREE" rev-parse HEAD 2>/dev/null || echo unknown)"
+  RETRY_STATUS_N="$(git -C "$RETRY_TREE" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  RETRY_STATUS_SHA="$(git -C "$RETRY_TREE" status --porcelain 2>/dev/null | sha256sum | cut -d' ' -f1)"
+fi
+
+# 持任务和物理工作树锁检查全部尝试，直至本次回执落盘。列表滞后时保留本地占位。
+if [ -n "$TASK_ID" ] || [ -n "$RETRY_TREE" ]; then
+  workers='{"result":{"workers":[]}}'
+  if [ -n "$RUN" ]; then
+    workers="$(orca_call 30 orchestration worker-list --run "$RUN")" || fail_orca "查询尝试链失败"
+    ak_orca_check_list_response "$workers" workers || fail_orca "无法确认 worker 列表"
+  fi
+  ak_check_writer_chain "$RETRY_TREE" "$RUN" "$TASK_ID" "$RETRY_OF" "$MAX_RETRIES" "$project" \
+    3<<<"$workers" 4<<<"$show" || fail_orca "不能确认当前任务或工作树只有一个写者，先对账"
 fi
 
 # ---- 最终 spec 准备（--no-brief 也保留角色与边界约束） ---------------------
@@ -542,6 +501,28 @@ mkdir -p "$STATE" 2>/dev/null || fail_orca "建不了状态目录：$STATE"
 chmod 700 "$STATE" 2>/dev/null || true
 log="$STATE/${run_id}.log"
 
+reservation="$RESERVATIONS/$run_id.json"
+record_reservation() {
+  local tmp
+  tmp="$(mktemp "$RESERVATIONS/.pending.XXXXXX")" || return 1
+  if jq -nc --arg run "$RUN" --arg project "$project" --arg task "$1" --arg dispatch "$2" \
+      --arg workspace "$3" --arg parent "$RETRY_OF" --arg time "$(date -Is)" \
+      '{project:$project,runId:$run,taskId:$task,dispatchId:$dispatch,workspace:$workspace,retryOf:$parent,at:$time}' \
+      >"$tmp" && mv -fT -- "$tmp" "$reservation"; then return 0; fi
+  rm -f -- "$tmp"
+  return 1
+}
+if ! record_reservation "$TASK_ID" "" "$RETRY_TREE"; then
+  restore_bound_run
+  fail_orca "无法持久化启动预留，未派发"
+fi
+if [ -n "$rec_file" ] && ! ak_verify_launch "$rec_file" "$RUN" "$TASK_ID" "$RETRY_OF"; then
+  # 此时尚未调用 worker-start。本地占位可以撤销，授权占用由验收端独立对账。
+  rm -f -- "$reservation"
+  restore_bound_run
+  fail_orca "未通过执行前的授权与上游证据复核"
+fi
+
 out="$(orca_call 180 orchestration worker-start \
   "${spec_args[@]}" \
   "${wt_args[@]}" \
@@ -565,7 +546,7 @@ eff_effort="$(printf '%s' "$out" | jq -r '.result.effectiveEffort // .result.eff
       "$AGENT" "$MODEL" "$EFFORT" "${RUN:-<new>}" "${TASK_ID:-<new>}" "$RUN_SOURCE"
     printf 'effective: agent=%s model=%s effort=%s rc=%s\n' \
       "${eff_agent:-unknown}" "${eff_model:-unknown}" "${eff_effort:-unknown}" "$rc"
-    printf '%s\n' "$(printf '%s' "$out" | head -c 4000)"
+    jq -c '{ok,dispatchId:.result.dispatchId,runId:.result.runId,taskId:.result.taskId}' <<<"$out" 2>/dev/null
   } >"$log"
 ) 2>/dev/null || true
 
@@ -586,29 +567,36 @@ got_run="$(printf '%s' "$out" | jq -r '.result.runId // empty' 2>/dev/null)"
 next_hint="$(printf '%s' "$out" | jq -r '.result.next // empty' 2>/dev/null)"
 kept="$(printf '%s' "$out" | jq -r '.result.keptOpen // false' 2>/dev/null)"
 
-if [ -z "$dispatch" ]; then
+if [ -z "$dispatch" ] || [ "$dispatch" = "$RETRY_OF" ] || ! jq -e '
+    (.result.dispatchId | type=="string") and (.result.runId | type=="string") and
+    (.result.taskId == null or (.result.taskId | type=="string"))' <<<"$out" >/dev/null; then
   restore_bound_run
   if [ "$RAW" -eq 1 ]; then printf '%s\n' "$out"; fi
   printf 'orca-worker: worker-start 回执缺 dispatchId，无法跟踪（未更新本地 Run 缓存）；不要重复派发，先按日志对账：%s\n' "$log" >&2
   exit 2
 fi
-if [ -n "$RUN" ] && [ -n "$got_run" ] && [ "$got_run" != "$RUN" ]; then
+if [ -z "$got_run" ] || { [ -n "$RUN" ] && [ "$got_run" != "$RUN" ]; }; then
   restore_bound_run
   if [ "$RAW" -eq 1 ]; then printf '%s\n' "$out"; fi
   printf 'orca-worker: worker-start 回执 runId（%s）与请求 Run（%s）不一致（未更新本地 Run 缓存）；请先对账：%s\n' "$got_run" "$RUN" "$log" >&2
   exit 2
 fi
-if [ -n "$TASK_ID" ] && [ -n "$task" ] && [ "$task" != "$TASK_ID" ]; then
+if [ -n "$TASK_ID" ] && [ "$task" != "$TASK_ID" ]; then
   restore_bound_run
   if [ "$RAW" -eq 1 ]; then printf '%s\n' "$out"; fi
   printf 'orca-worker: worker-start 回执 taskId（%s）与请求 Task（%s）不一致（未更新本地 Run 缓存）；请先对账：%s\n' "$task" "$TASK_ID" "$log" >&2
   exit 2
 fi
 
+if [ -n "$RETRY_TREE" ] && { [ ! -d "$ws" ] || [ "$(ak_worktree_root "$ws" || realpath -- "$ws")" != "$RETRY_TREE" ]; }; then
+  restore_bound_run
+  fail_orca "派发回执未确认原工作树，保留预留待对账"
+fi
 # 身份全部校验通过后，才原子更新本地 Run 缓存！
 if [ -n "$got_run" ]; then
   RUN="$got_run"
 fi
+record_reservation "$task" "$dispatch" "$ws" || fail_orca "启动回执已收到但写预留记录失败，保留现场待对账"
 if [ -n "$RUN" ]; then
   tmp_run="$(mktemp "$RUN_DIR/.run.XXXXXX")" || true
   if [ -n "${tmp_run:-}" ]; then
@@ -637,24 +625,25 @@ fi
 
 # 重派记录：保留新旧 ID、原树、HEAD 与未提交状态摘要
 if [ -n "$RETRY_OF" ]; then
-  mkdir -p "$RETRY_DIR" 2>/dev/null || true
+  mkdir -p "$RETRY_DIR" || fail_orca "已启动但无法保存重派记录，先对账"
   chmod 700 "$RETRY_DIR" 2>/dev/null || true
   retry_file="$RETRY_DIR/$run_id.json"
+  tmp_retry="$(mktemp "$RETRY_DIR/.retry.XXXXXX")" || fail_orca "已启动但无法写入重派记录，先对账"
   ( umask 077
     jq -nc --arg retry_of "$RETRY_OF" --arg dispatch "$dispatch" --arg task "$task" \
-      --arg run "$RUN" --arg tree "${RETRY_TREE:-}" --arg head "${RETRY_HEAD:-}" \
+      --arg project "$project" --arg run "$RUN" --arg tree "${RETRY_TREE:-}" --arg head "${RETRY_HEAD:-}" \
       --arg status_sha "${RETRY_STATUS_SHA:-}" --argjson status_n "${RETRY_STATUS_N:-0}" \
       --argjson sent "$sent_followup" --arg old_workspace "${old_workspace:-}" \
       --arg req_agent "$AGENT" --arg req_model "$MODEL" --arg req_effort "$EFFORT" \
       --arg eff_agent "${eff_agent:-}" --arg eff_model "${eff_model:-}" --arg eff_effort "${eff_effort:-}" \
       --arg ts "$(date -Is)" '
-      {retryOf:$retry_of, newDispatch:$dispatch, taskId:$task, runId:$run,
+      {project:$project, retryOf:$retry_of, newDispatch:$dispatch, taskId:$task, runId:$run,
        tree:$tree, head:($head // ""), uncommittedCount:$status_n, statusSha256:$status_sha,
        oldWorkspace:$old_workspace, followupSent:($sent == 1),
        requested:{agent:$req_agent, model:$req_model, effort:$req_effort},
        effective:{agent:$eff_agent, model:$eff_model, effort:$eff_effort},
-       createdAt:$ts}' >"$retry_file"
-  ) 2>/dev/null || true
+       createdAt:$ts}' >"$tmp_retry"
+  ) && mv -fT -- "$tmp_retry" "$retry_file" || fail_orca "已启动但保存重派记录失败，先对账"
 fi
 
 # 定期清理过期普通日志（不动 state 映射与重试记录）

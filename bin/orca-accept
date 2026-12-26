@@ -1,435 +1,578 @@
 #!/usr/bin/env bash
-# orca-accept — 独立验收/报告/批准证据生成器（在 worker 不可覆盖的位置原子落盘）。
-#
-# 设计要点：
-#   - 从受信任的基准检查注册表（--registry）按 --check-id 加载固定参数与通过条件；
-#     绝不执行来自任务简报的自由文本命令。
-#   - 区分三类依赖证据：
-#       accepted  默认实现依赖：运行可信检查，保存原始退出码、候选摘要、输入摘要与产物摘要；
-#                 仅当退出码匹配预期且全部产物可读时标记 passed=true。
-#       reported  报告类依赖（如缺陷分析、科研负结果报告）：检查可失败或结果无提升，
-#                 但只要报告文件存在且完整可读（--report-file），仍产出 reportValid=true，
-#                 供声明 `:reported` 的下游继续推进，同时阻止 `:accepted` 下游误用。
-#       approved  高成本/对外发布动作：先核验同一 (run, task, dispatch, candidate) 已有通过的
-#                 accepted 记录，再写入逐动作批准人、批准动作与可选预算上限。
-#   - 可用 --snapshot-tree 把已验证的工作树变动导出为只读不可变补丁/清单快照，
-#     供下游在只读状态下消费上游成果，不为传递成果擅自提交、合并或共享可写目录。
-#
-# 检查注册表格式（JSON）：
-#   {
-#     "version": "1.0",
-#     "checks": {
-#       "unit-tests": {
-#         "version": "1",
-#         "argv": ["pytest", "-q"],
-#         "expectExit": 0
-#       }
-#     }
-#   }
-#
-# 用法：
-#   orca-accept --run <run> --task <task> --dispatch <disp> \
-#     --registry <checks.json> --check-id <id> [--tree <dir>] [--artifact <path>...] [--json]
-#   orca-accept --kind reported --run <run> --task <task> --dispatch <disp> \
-#     --report-file <path> [--registry <checks.json> --check-id <id>] [--tree <dir>] [--json]
-#   orca-accept --kind approved --run <run> --task <task> --dispatch <disp> \
-#     --approve-by <who> --action <action> [--budget <limit>] [--json]
-#
-# 退出码：0 证据已写入且满足目标口径；4 检查运行完成但未通过（已写入 passed=false 记录）；
-#         1 参数/注册表错误；2 系统/写盘错误。
-
+# orca-accept — 写入和复核同一份验收、报告与逐动作许可契约。
 set -uo pipefail
 umask 077
-
 KIT="${AGENT_KIT:-$HOME/.agent-kit}"
-STATE="$KIT/state/orca"
-ACC_DIR="$STATE/acceptance"
-ART_DIR="$STATE/artifacts"
-TASK_DIR="$STATE/tasks"
-AK_PROG="orca-accept"
+. "$KIT/lib.sh" || exit 2
+exec python3 -I - "$KIT" "$(ak_orca_bin || true)" "$@" 3< <(ak_secret_policy_py) <<'PY'
+import argparse, datetime, hashlib, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time
+from pathlib import Path
 
-die() { printf 'orca-accept: %s\n' "$*" >&2; exit 1; }
-fail2() { printf 'orca-accept: %s\n' "$*" >&2; exit 2; }
-usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0; }
+exec(os.fdopen(3).read())
+kit, orca, *args = sys.argv[1:]
+state = Path(kit).resolve() / 'state/orca'
+decisions = Path.home() / '.config/agent-kit/decisions'
+check_path = '/usr/local/bin:/usr/bin:/bin'
 
-KIND="accepted"
-RUN_ID=""
-TASK_ID=""
-DISPATCH_ID=""
-REGISTRY=""
-CHECK_ID=""
-TREE=""
-SPEC_SHA=""
-REPORT_FILE=""
-APPROVE_BY=""
-APPROVE_ACTION=""
-BUDGET=""
-SNAPSHOT_TREE=0
-JSON_OUT=0
-TIMEOUT=1800
-ARTIFACTS=()
-INPUTS=()
 
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --kind) [ $# -ge 2 ] || die "--kind 需要参数"; KIND="$2"; shift 2 ;;
-    --run) [ $# -ge 2 ] || die "--run 需要参数"; RUN_ID="$2"; shift 2 ;;
-    --task) [ $# -ge 2 ] || die "--task 需要参数"; TASK_ID="$2"; shift 2 ;;
-    --dispatch) [ $# -ge 2 ] || die "--dispatch 需要参数"; DISPATCH_ID="$2"; shift 2 ;;
-    --registry) [ $# -ge 2 ] || die "--registry 需要参数"; REGISTRY="$2"; shift 2 ;;
-    --check-id) [ $# -ge 2 ] || die "--check-id 需要参数"; CHECK_ID="$2"; shift 2 ;;
-    --tree) [ $# -ge 2 ] || die "--tree 需要参数"; TREE="$2"; shift 2 ;;
-    --spec-sha) [ $# -ge 2 ] || die "--spec-sha 需要参数"; SPEC_SHA="$2"; shift 2 ;;
-    --artifact) [ $# -ge 2 ] || die "--artifact 需要参数"; ARTIFACTS+=("$2"); shift 2 ;;
-    --input) [ $# -ge 2 ] || die "--input 需要参数"; INPUTS+=("$2"); shift 2 ;;
-    --report-file) [ $# -ge 2 ] || die "--report-file 需要参数"; REPORT_FILE="$2"; shift 2 ;;
-    --approve-by) [ $# -ge 2 ] || die "--approve-by 需要参数"; APPROVE_BY="$2"; shift 2 ;;
-    --action) [ $# -ge 2 ] || die "--action 需要参数"; APPROVE_ACTION="$2"; shift 2 ;;
-    --budget) [ $# -ge 2 ] || die "--budget 需要参数"; BUDGET="$2"; shift 2 ;;
-    --snapshot-tree) SNAPSHOT_TREE=1; shift ;;
-    --timeout) [ $# -ge 2 ] || die "--timeout 需要参数"; TIMEOUT="$2"; shift 2 ;;
-    --json) JSON_OUT=1; shift ;;
-    -h|--help) usage ;;
-    -*) die "未知选项 $1（-h 看用法）" ;;
-    *) die "多余参数 $1（-h 看用法）" ;;
-  esac
-done
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
 
-case "$KIND" in
-  accepted|reported|approved) ;;
-  *) die "--kind 只能是 accepted | reported | approved" ;;
-esac
-[ -n "$RUN_ID" ] || die "缺少 --run"
-[ -n "$TASK_ID" ] || die "缺少 --task"
-[ -n "$DISPATCH_ID" ] || die "缺少 --dispatch"
-case "$TASK_ID" in */*|.*|'') die "--task 不合法：$TASK_ID" ;; esac
-case "$DISPATCH_ID" in */*|.*|'') die "--dispatch 不合法：$DISPATCH_ID" ;; esac
-case "$TIMEOUT" in ''|*[!0-9]*) die "--timeout 必须是整数秒" ;; esac
 
-command -v python3 >/dev/null 2>&1 || die "找不到 python3"
-command -v jq >/dev/null 2>&1 || die "找不到 jq"
+def ident(value):
+    require(isinstance(value, str) and re.fullmatch(r'[\w-][\w.:-]*', value), '非法或缺失的记录标识')
+    return value
 
-. "$KIT/lib.sh"
 
-# 若未传 --spec-sha，自动从本地 Task 记录读取绑定摘要
-if [ -z "$SPEC_SHA" ] && [ -f "$TASK_DIR/$TASK_ID.json" ]; then
-  SPEC_SHA="$(jq -r '.specSha256 // empty' "$TASK_DIR/$TASK_ID.json" 2>/dev/null || true)"
-fi
+def encode(obj):
+    return json.dumps(obj, sort_keys=True, ensure_ascii=True, separators=(',', ':'), allow_nan=False).encode()
 
-if [ -n "$TREE" ]; then
-  [ -d "$TREE" ] || die "--tree 目录不存在：$TREE"
-  TREE="$(cd "$TREE" && pwd -P)"
-fi
 
-mkdir -p "$ACC_DIR" "$ART_DIR" || fail2 "建不了验收存储目录：$ACC_DIR"
-chmod 700 "$STATE" "$ACC_DIR" "$ART_DIR" 2>/dev/null || true
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
 
-# ---- approved 模式：必须基于已通过且绑定的 accepted 记录 --------------------
-if [ "$KIND" = "approved" ]; then
-  [ -n "$APPROVE_BY" ] || die "--kind approved 必须指定 --approve-by <批准人>"
-  [ -n "$APPROVE_ACTION" ] || die "--kind approved 必须指定 --action <具体动作>"
-  existing="$ACC_DIR/$TASK_ID.json"
-  [ -f "$existing" ] || die "缺少已通过的验收记录（$existing），不能批准未验收任务"
-  out_tmp="$(mktemp "$ACC_DIR/.acc.XXXXXX")" || fail2 "建不了临时文件"
-  python3 - "$existing" "$out_tmp" "$RUN_ID" "$TASK_ID" "$DISPATCH_ID" "$SPEC_SHA" \
-    "$APPROVE_BY" "$APPROVE_ACTION" "$BUDGET" <<'PY'
-import datetime, hashlib, json, os, sys
 
-(existing_p, out_p, run_id, task_id, disp_id, spec_sha,
- approve_by, action, budget) = sys.argv[1:10]
-rec = json.load(open(existing_p, "r", encoding="utf-8"))
-if rec.get("passed") is not True or rec.get("kind") not in ("accepted", "approved"):
-    sys.stderr.write("orca-accept: 现有记录未通过验收，拒绝批准\n")
-    sys.exit(1)
-if rec.get("runId") != run_id or rec.get("taskId") != task_id or rec.get("dispatchId") != disp_id:
-    sys.stderr.write("orca-accept: 现有验收记录与当前 (run, task, dispatch) 不一致，拒绝批准\n")
-    sys.exit(1)
-if spec_sha and rec.get("specSha256") and rec.get("specSha256") != spec_sha:
-    sys.stderr.write("orca-accept: 现有验收记录的 specSha256 已过期，拒绝批准\n")
-    sys.exit(1)
-# 核验已记录产物依然可读且未篡改
-for art in rec.get("artifacts", []):
-    p = art.get("path", "")
-    want = art.get("sha256", "")
-    if not p or not os.path.isfile(p):
-        sys.stderr.write(f"orca-accept: 已验收产物缺失：{p}\n")
-        sys.exit(1)
-    got = hashlib.sha256(open(p, "rb").read()).hexdigest()
-    if want and got != want:
-        sys.stderr.write(f"orca-accept: 已验收产物摘要变化：{p}\n")
-        sys.exit(1)
+def load(path):
+    return json.loads(path.read_bytes())
 
-rec["kind"] = "approved"
-rec["approved"] = True
-rec["approvedBy"] = approve_by
-rec["approvedAction"] = action
-if budget:
-    rec["budget"] = budget
-rec["approvedAt"] = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-open(out_p, "w", encoding="utf-8").write(json.dumps(rec, ensure_ascii=False, indent=2) + "\n")
-PY
-  rc=$?
-  if [ "$rc" -ne 0 ]; then
-    rm -f -- "$out_tmp"
-    exit "$rc"
-  fi
-  chmod 600 "$out_tmp" 2>/dev/null || true
-  cp -- "$out_tmp" "$ACC_DIR/${TASK_ID}-${DISPATCH_ID}.json" 2>/dev/null || true
-  chmod 600 "$ACC_DIR/${TASK_ID}-${DISPATCH_ID}.json" 2>/dev/null || true
-  mv -f -- "$out_tmp" "$ACC_DIR/$TASK_ID.json" || { rm -f -- "$out_tmp"; fail2 "写入批准记录失败"; }
-  if [ "$JSON_OUT" -eq 1 ]; then cat -- "$ACC_DIR/$TASK_ID.json"; fi
-  exit 0
-fi
 
-# ---- accepted / reported 模式：执行受信任检查或校验报告并原子落盘 ----------
-if [ "$KIND" = "accepted" ]; then
-  [ -n "$REGISTRY" ] || die "--kind accepted 必须指定受信任的 --registry <checks.json>"
-  [ -n "$CHECK_ID" ] || die "--kind accepted 必须指定 --check-id <id>"
-fi
-if [ "$KIND" = "reported" ]; then
-  [ -n "$REPORT_FILE" ] || die "--kind reported 必须指定 --report-file <报告路径>"
-  [ -f "$REPORT_FILE" ] || die "报告文件不存在：$REPORT_FILE"
-fi
-if [ -n "$REGISTRY" ]; then
-  [ -f "$REGISTRY" ] || die "检查注册表不存在：$REGISTRY"
-  REGISTRY="$(cd "$(dirname "$REGISTRY")" && pwd -P)/$(basename "$REGISTRY")"
-fi
+def store(path, data, *, replace=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), 0o400)
+            os.fsync(f.fileno())
+            if replace:
+                os.replace(tmp, path)
+            else:
+                try:
+                    os.link(tmp, path)
+                except FileExistsError:
+                    require(path.read_bytes() == data, '同名证据已变化，保留原件')
+        finally:
+            tmp.unlink(missing_ok=True)
 
-out_tmp="$(mktemp "$ACC_DIR/.acc.XXXXXX")" || fail2 "建不了临时文件"
-ARTIFACTS_JSON="$(printf '%s\n' "${ARTIFACTS[@]+"${ARTIFACTS[@]}"}" | jq -Rn '[inputs | select(length > 0)]')"
-INPUTS_JSON="$(printf '%s\n' "${INPUTS[@]+"${INPUTS[@]}"}" | jq -Rn '[inputs | select(length > 0)]')"
 
-python3 - "$out_tmp" "$KIND" "$RUN_ID" "$TASK_ID" "$DISPATCH_ID" "$SPEC_SHA" \
-  "$REGISTRY" "$CHECK_ID" "$TREE" "$REPORT_FILE" "$SNAPSHOT_TREE" \
-  "$ART_DIR" "$ARTIFACTS_JSON" "$INPUTS_JSON" "$TIMEOUT" <<'PY'
-import datetime, hashlib, json, os, stat, subprocess, sys
-
-(out_p, kind, run_id, task_id, disp_id, spec_sha,
- registry_p, check_id, tree, report_file, snap_flag_s,
- art_root, artifacts_json, inputs_json, timeout_s) = sys.argv[1:16]
-
-snap_flag = (snap_flag_s == "1")
-timeout_sec = int(timeout_s)
-artifact_paths = json.loads(artifacts_json)
-input_paths = json.loads(inputs_json)
-now_iso = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-
-def sha256_file(p):
+def file_info(path, role):
+    path = Path(path)
+    real = path.resolve(strict=True)
+    require(path.absolute() == real and real.is_file(), f'文件路径不规范、软链或不可读：{path}')
+    require(not is_secret(str(real)), '凭据路径不允许作为输入或交付物')
     h = hashlib.sha256()
-    size = 0
-    with open(p, "rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
+    with real.open('rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
             h.update(chunk)
-            size += len(chunk)
-    return size, h.hexdigest()
+    return dict(path=str(real), sha256=h.hexdigest(), bytes=real.stat().st_size, role=role)
 
-def compute_tree_candidate_sha(d):
-    if not d:
-        return "", ""
-    p_top = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if p_top.returncode != 0:
-        return d, ""
-    root = os.path.realpath(p_top.stdout.strip())
-    h = hashlib.sha256()
-    head = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"],
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    h.update((head.stdout.strip() if head.returncode == 0 else "NO_HEAD").encode("utf-8"))
-    h.update(b"\0DIFF\0")
-    diff = subprocess.run(["git", "-C", root, "--no-pager", "-c", "color.ui=false", "diff", "HEAD", "--"],
+
+def git(tree, *argv, allowed=(0,)):
+    proc = subprocess.run(['git','--literal-pathspecs','-C',str(tree),*argv],
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if diff.returncode == 0:
-        h.update(diff.stdout)
-    untr = subprocess.run(["git", "-C", root, "ls-files", "--others", "--exclude-standard", "-z"],
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if untr.returncode == 0:
-        for rel_b in sorted(x for x in untr.stdout.split(b"\0") if x):
-            rel = rel_b.decode("utf-8", errors="surrogateescape")
-            full = os.path.join(root, rel)
-            if os.path.isfile(full):
-                sz, dig = sha256_file(full)
-                h.update(f"U\t{rel}\t{sz}\t{dig}\n".encode("utf-8", errors="surrogateescape"))
-    return root, h.hexdigest()
+    require(proc.returncode in allowed, f'Git {argv[0]} 读取失败，不能确认候选')
+    return proc.stdout
 
-def compute_input_sha(paths):
-    if not paths:
-        return ""
-    h = hashlib.sha256()
-    for p in sorted(paths):
-        real = os.path.realpath(p)
-        if not os.path.isfile(real):
-            sys.stderr.write(f"orca-accept: 输入文件不存在：{p}\n")
-            sys.exit(1)
-        sz, dig = sha256_file(real)
-        h.update(f"{real}\t{sz}\t{dig}\n".encode("utf-8", errors="surrogateescape"))
-    return h.hexdigest()
 
-project_root, candidate_sha = compute_tree_candidate_sha(tree)
-input_sha = compute_input_sha(input_paths)
+def root(tree):
+    return Path(os.fsdecode(git(tree,'rev-parse','--show-toplevel').rstrip(b'\n'))).resolve(strict=True)
 
-# 加载受信任检查定义
-check_version = ""
-registry_sha = ""
-raw_exit = None
-check_stdout = ""
-check_stderr = ""
-check_passed = False
 
-if registry_p and check_id:
-    _, registry_sha = sha256_file(registry_p)
+def repository(tree):
+    return (Path(tree) / os.fsdecode(git(tree,'rev-parse','--git-common-dir').rstrip(b'\n'))).resolve(strict=True)
+
+
+def git_paths(tree, *argv):
+    return [os.fsdecode(x) for x in git(tree, *argv).split(b'\0') if x]
+
+
+def candidate(tree, copy_to=None, excluded=()):
+    # Git 已跟踪及非忽略的新文件。按文件名、类型、可执行位和完整字节计算，拒绝越界链接和子模块。
+    head = git(tree,'rev-parse','--verify','HEAD').strip().decode()
+    require(not git(tree,'ls-files','-u','-z'), '候选还有未合并条目')
+    paths = git_paths(tree,'ls-files','--cached','--others','--exclude-standard','-z')
+    rows = []
+    for rel in sorted(set(paths)):
+        p = tree / rel
+        require(not p.is_symlink() and p.resolve() == p, '候选含软链，需先独立核对')
+        if not p.exists():
+            continue
+        require(p.is_file(), '子模块或特殊文件需要独立核对')
+        h = hashlib.sha256()
+        dest = None
+        if copy_to and rel not in excluded and not is_secret(rel):
+            target = copy_to / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            dest = target.open('xb')
+        try:
+            with p.open('rb') as f:
+                for data in iter(lambda: f.read(1024 * 1024), b''):
+                    h.update(data)
+                    if dest:
+                        dest.write(data)
+        finally:
+            if dest:
+                dest.close()
+        executable = bool(p.stat().st_mode & 0o111)
+        if dest:
+            target.chmod(0o500 if executable else 0o400)
+        rows.append((rel, executable, h.hexdigest()))
+    return head, digest(encode([head, rows]))
+
+
+def frozen_files(folder):
+    files = []
+    for p in sorted(folder.rglob('*')):
+        require(not p.is_symlink(), '检查创建了软链')
+        if not p.is_dir():
+            files.append((str(p.relative_to(folder)), p.stat().st_mode, file_info(p, 'source')['sha256']))
+    return digest(encode(files))
+
+
+def change_set(tree):
+    # 不解析补丁头。一次确定重命名两端，受保护的删除伴随新增时从严排除可能的改名。
+    diff = ['diff','--no-ext-diff','--no-textconv']
+    status = iter(git_paths(tree,*diff,'--name-status','-z','-M','-C','--find-copies-harder','HEAD','--'))
+    tracked, added, deleted, blocked = set(), set(), set(), set()
+    for op in status:
+        old = next(status)
+        new = next(status) if op[:1] in ('C','R') else old
+        require(op[0] in 'ACDMRT', 'Git 路径状态不明确')
+        if op.startswith('D'):
+            deleted.add(old)
+        if op.startswith('A'):
+            added.add(new)
+        if is_secret(old) or is_secret(new):
+            blocked.update([old,new])
+        else:
+            tracked.update([old,new])
+    other = set(git_paths(tree,'ls-files','--others','--exclude-standard','-z'))
+    added.update(other)
+    blocked.update(filter(is_secret, other))
+    if blocked & deleted:
+        blocked.update(added)
+    if blocked & added:
+        blocked.update(deleted)
+    for row in git_paths(tree,*diff,'--no-renames','--numstat','-z','HEAD','--'):
+        plus, minus, path = row.split('\t', 2)
+        if '-' in (plus, minus):
+            blocked.add(path)
+    for rel in (other | tracked) - blocked:
+        p = tree / rel
+        if p.is_file() and p.resolve()==p:
+            with p.open('rb') as f:
+                if b'\0' in f.read(8192):
+                    blocked.add(rel)
+    # 字面路径如指向目录，Git 仍会递归匹配。父子边界交叠时一并保留待核。
+    parents = {str(p) for f in blocked for p in Path(f).parents}
+    blocked.update(parents & tracked)
+    return tracked, other, blocked
+
+
+def snapshot(tree, rec, changes):
+    tracked, other, blocked = changes
+    flags = ['--no-color','--no-ext-diff','--no-textconv','--no-renames','--src-prefix=a/','--dst-prefix=b/']
+    patch = bytearray()
+    allowed = sorted(tracked - blocked)
+    for i in range(0,len(allowed),100):
+        patch += git(tree, 'diff', *flags, 'HEAD', '--', *allowed[i:i+100])
+    for rel in sorted(other - blocked):
+        patch += git(tree, 'diff','--no-index',*flags,'--','/dev/null',rel,allowed=(0,1))
+    meta = {k:rec[k] for k in ('project','runId','taskId','dispatchId','candidateSha','head')}
+    meta.update(patchSha256=digest(patch), excludedCount=len(blocked))
+    out = state / 'artifacts' / digest(encode(meta))
+    store(out/'candidate.patch', patch)
+    store(out/'manifest.json', encode(meta))
+    rec['artifacts'] += [file_info(out/'candidate.patch','snapshot_patch'), file_info(out/'manifest.json','snapshot_manifest')]
+
+
+def definition(registry, check_id, tree, project):
+    if not registry and not check_id:
+        return {}, None
+    p = Path(registry).resolve(strict=True)
+    require(p.is_file() and tree not in p.parents and project not in p.parents,
+            '注册表必须保存在候选与项目之外的可信目录')
+    raw = p.read_bytes()
+    reg = json.loads(raw)
+    chk = reg['checks'][check_id]
+    argv = chk['argv']
+    require(type(argv) is list and argv and all(type(a) is str and a for a in argv), '检查 argv 无效')
+    expected = chk.get('expectExit',0)
+    require(type(expected) is int and 0 <= expected <= 255, 'expectExit 必须是 0–255 的整数')
+    deps = chk.get('files',[])
+    require(type(deps) is list and all(isinstance(x,str) and x for x in deps), 'files 必须是文件名数组')
+    exe = shutil.which(argv[0], path=check_path)
+    require(exe and (os.path.isabs(argv[0]) or '/' not in argv[0]), '检查入口缺失或不是可信可执行路径')
+    files = [Path(exe).resolve()] + [(p.parent/x).resolve() for x in deps]
+    files += [Path(a).resolve() for a in argv[1:] if os.path.isabs(a) and Path(a).is_file()]
+    require(all(tree not in x.parents and project not in x.parents for x in files), '检查入口和依赖必须独立于候选')
+    return dict(checkId=check_id, checkVersion=str(chk.get('version',reg.get('version','1'))),
+                registry=str(p), registrySha256=digest(raw), expectExit=expected,
+                checkFiles=[file_info(x,'check') for x in files]), [str(files[0]), *argv[1:]]
+
+
+def run_check(argv, folder, timeout):
+    out = folder.parent/'out'
+    out.mkdir()
+    env = dict(PATH=check_path, HOME=str(out), TMPDIR=str(out), AK_CHECK_OUTPUT=str(out),
+               LANG='C.UTF-8', PYTHONDONTWRITEBYTECODE='1', PYTHONNOUSERSITE='1')
+    before = frozen_files(folder)
+    started = time.monotonic()
+    proc = subprocess.Popen(argv, cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
-        reg = json.load(open(registry_p, "r", encoding="utf-8"))
-    except Exception as exc:
-        sys.stderr.write(f"orca-accept: 注册表 JSON 解析失败：{exc}\n")
-        sys.exit(1)
-    checks = reg.get("checks")
-    if not isinstance(checks, dict) or check_id not in checks:
-        sys.stderr.write(f"orca-accept: 注册表 {registry_p} 中找不到检查编号：{check_id}\n")
-        sys.exit(1)
-    chk = checks[check_id]
-    argv = chk.get("argv")
-    if not isinstance(argv, list) or not argv or not all(isinstance(x, str) and x for x in argv):
-        sys.stderr.write(f"orca-accept: 检查 {check_id} 缺少合法的 argv 字符串数组\n")
-        sys.exit(1)
-    expect_exit = int(chk.get("expectExit", 0))
-    check_version = str(chk.get("version", reg.get("version", "1")))
-    cwd = project_root or tree or os.getcwd()
-    try:
-        proc = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True, timeout=timeout_sec)
-        raw_exit = proc.returncode
-        check_stdout = proc.stdout[-4000:]
-        check_stderr = proc.stderr[-4000:]
-        check_passed = (raw_exit == expect_exit)
+        status = proc.wait(timeout=timeout)
+        outcome = 'completed' if status >= 0 else 'signal'
     except subprocess.TimeoutExpired:
-        raw_exit = 124
-        check_stderr = f"timeout after {timeout_sec}s"
-        check_passed = False
-    except OSError as exc:
-        raw_exit = 127
-        check_stderr = str(exc)
-        check_passed = False
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        status, outcome = None, 'timeout'
+    require(before == frozen_files(folder), '检查改写了冻结候选，拒绝验收')
+    return dict(exitCode=status, execution=outcome, elapsedSec=round(time.monotonic()-started,3))
 
-# 校验并记录所有显式声明的产物
-artifacts = []
-for ap in artifact_paths:
-    real = os.path.realpath(ap)
-    if not os.path.isfile(real):
-        sys.stderr.write(f"orca-accept: 声明的产物文件不存在：{ap}\n")
-        sys.exit(1)
-    sz, dig = sha256_file(real)
-    artifacts.append({"path": real, "bytes": sz, "sha256": dig, "role": "artifact"})
 
-# 若要求生成只读不可变工作树快照，供下游消费上游成果
-if snap_flag and project_root:
-    snap_dir = os.path.join(art_root, f"{task_id}-{disp_id}")
-    if os.path.exists(snap_dir):
-        # 已有旧只读快照先恢复写权限再覆盖重生成
-        for r, ds, fs in os.walk(snap_dir):
-            os.chmod(r, 0o700)
-            for fn in fs:
-                os.chmod(os.path.join(r, fn), 0o600)
-    os.makedirs(snap_dir, exist_ok=True)
-    patch_p = os.path.join(snap_dir, "candidate.patch")
-    manifest_p = os.path.join(snap_dir, "manifest.json")
-    diff_res = subprocess.run(["git", "-C", project_root, "--no-pager", "-c", "color.ui=false", "diff", "HEAD", "--"],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    patch_bytes = bytearray(diff_res.stdout if diff_res.returncode == 0 else b"")
-    untr = subprocess.run(["git", "-C", project_root, "ls-files", "--others", "--exclude-standard", "-z"],
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    untr_files = []
-    if untr.returncode == 0:
-        for rel_b in sorted(x for x in untr.stdout.split(b"\0") if x):
-            rel = rel_b.decode("utf-8", errors="surrogateescape")
-            untr_files.append(rel)
-            ud = subprocess.run(["git", "-C", project_root, "diff", "--no-index", "--no-color", "--", "/dev/null", rel],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            patch_bytes.extend(ud.stdout)
-    open(patch_p, "wb").write(bytes(patch_bytes))
-    psz, pdig = sha256_file(patch_p)
-    open(manifest_p, "w", encoding="utf-8").write(json.dumps({
-        "runId": run_id, "taskId": task_id, "dispatchId": disp_id,
-        "worktree": project_root, "candidateSha": candidate_sha,
-        "patchSha256": pdig, "patchBytes": psz, "untrackedFiles": untr_files,
-        "createdAt": now_iso,
-    }, ensure_ascii=False, indent=2) + "\n")
-    msz, mdig = sha256_file(manifest_p)
-    # 设为只读不可变（0444/0500 对同用户去除写权限，防止下游修改）
-    os.chmod(patch_p, 0o400)
-    os.chmod(manifest_p, 0o400)
-    os.chmod(snap_dir, 0o500)
-    artifacts.append({"path": patch_p, "bytes": psz, "sha256": pdig, "role": "snapshot_patch"})
-    artifacts.append({"path": manifest_p, "bytes": msz, "sha256": mdig, "role": "snapshot_manifest"})
+def graph_for(task):
+    graph = load(state / ('fanout-'+ident(task['planKey'])+'.json'))
+    node = graph['tasks'][task['name']]
+    require(graph['version']==3 and graph['planKey']==task['planKey'] and
+            graph['project']==task['project'] and graph['runId']==task['runId'] and
+            node['taskId']==task['taskId'] and node['specSha256']==task['specSha256'] and
+            node['deps']==task['deps'] and task['requiresApproval'] is any(
+                dep.endswith(':approved') for dep in node['deps']), '任务与计划绑定不一致')
+    return graph
 
-report_valid = False
-report_meta = None
-if report_file:
-    real_rep = os.path.realpath(report_file)
-    if not os.path.isfile(real_rep):
-        sys.stderr.write(f"orca-accept: 报告文件不存在：{report_file}\n")
-        sys.exit(1)
-    rsz, rdig = sha256_file(real_rep)
-    report_valid = (rsz > 0)
-    report_meta = {"path": real_rep, "bytes": rsz, "sha256": rdig}
-    artifacts.append({"path": real_rep, "bytes": rsz, "sha256": rdig, "role": "report"})
 
-if kind == "accepted":
-    passed = bool(check_passed)
-    verdict = "passed" if passed else "failed"
-else:
-    passed = bool(check_passed) if (registry_p and check_id) else False
-    verdict = "reported" if report_valid else "invalid_report"
+def task_for(run, tid):
+    task = load(state/'tasks'/(ident(tid)+'.json'))
+    require(task['runId']==run and task['taskId']==tid, 'Run 或 Task 不匹配')
+    return task
 
-record = {
-    "schemaVersion": 1,
-    "kind": kind,
-    "project": project_root,
-    "runId": run_id,
-    "taskId": task_id,
-    "dispatchId": disp_id,
-    "specSha256": spec_sha,
-    "candidateSha": candidate_sha,
-    "inputSha": input_sha,
-    "checkId": check_id,
-    "checkVersion": check_version,
-    "registrySha256": registry_sha,
-    "exitCode": raw_exit,
-    "passed": passed,
-    "reportValid": report_valid or passed,
-    "verdict": verdict,
-    "artifacts": artifacts,
-    "report": report_meta,
-    "stdoutTail": check_stdout,
-    "stderrTail": check_stderr,
-    "createdAt": now_iso,
-}
 
-open(out_p, "w", encoding="utf-8").write(json.dumps(record, ensure_ascii=False, indent=2) + "\n")
-if kind == "accepted" and not passed:
-    sys.exit(4)
-if kind == "reported" and not report_valid:
-    sys.exit(4)
-sys.exit(0)
+def remote_list(run, field):
+    cmd = [orca,'orchestration',field[:-1]+'-list','--run',run,'--environment','local','--json','--full']
+    result = json.loads(subprocess.check_output(cmd,timeout=30,stderr=subprocess.DEVNULL))
+    require(result.get('ok') is True and type(result['result'][field]) is list and
+            not result.get('nextCursor') and not result['result'].get('nextCursor'), '远端状态不明或列表不完整')
+    return result['result'][field]
+
+
+def workspace_of(worker):
+    workspace = worker.get('workspacePath') or worker.get('workspace')
+    require(isinstance(workspace,str) and os.path.isabs(workspace) and Path(workspace).is_dir(),
+            '当前派发工作树缺失，等待核实')
+    return root(workspace)
+
+
+def current(graph, name, tasks, workers):
+    node = graph['tasks'][name]
+    tid = node['taskId']
+    matches = [t for t in tasks if (t.get('id') or t.get('taskId')) == tid]
+    require(len(matches)==1 and matches[0]['status']=='completed' and matches[0]['title']==node['title']
+            and digest(matches[0]['spec'].encode())==node['specSha256'], '上游未完成或远端任务说明不匹配')
+    chain = {}
+    for w in workers:
+        if tid not in (w.get('taskIds') or []) and (w.get('taskId') or w.get('task_id')) != tid:
+            continue
+        d = ident(w['dispatchId'])
+        require(d not in chain and w.get('runId',graph['runId'])==graph['runId']
+                and w.get('liveness')=='exited' and w.get('stopReason') in (None,'','exited') and w.get('state') in ('completed','succeeded','failed','stopped','cancelled','canceled','closed','abandoned'),
+                'Dispatch 归属或活性不明')
+        chain[d] = w
+    for path in (state/'reservations').glob('*.json'):
+        local = load(path)
+        if (local['project'],local['runId'],local['taskId']) != (graph['project'],graph['runId'],tid):
+            continue
+        did = local['dispatchId']
+        require(did in chain, '本地仍有未对账的启动预留')
+        parent = local.get('retryOf')
+        if parent:
+            require(chain[did].get('retryOf') in (None,'',parent), '远端派发链与本地不一致')
+            chain[did]['retryOf'] = parent
+    parents = [w['retryOf'] for w in chain.values() if w.get('retryOf')]
+    heads = set(chain)-set(parents)
+    require(len(heads)==1 and len(set(parents))==len(parents), 'Dispatch 链不唯一或缺失')
+    latest = heads.pop()
+    d = latest
+    seen = set()
+    while d:
+        require(d in chain and d not in seen, 'Dispatch 链不完整')
+        seen.add(d)
+        d = chain[d].get('retryOf')
+    require(len(seen)==len(chain) and node.get('dispatchId') in seen, 'Dispatch 历史与本地不一致')
+    require(chain[latest]['state'] in ('completed','succeeded'), '最近的 Dispatch 未确认成功完成')
+    return chain[latest]
+
+
+def evidence_dir(graph, tid, kind):
+    return state/'evidence'/ident(graph['planKey'])/ident(tid)/kind
+
+
+def useful_report(path):
+    text = Path(path).read_text(encoding='utf-8')
+    return bool(text.strip()) and '\0' not in text
+
+
+def verify(graph, name, condition, tasks, workers):
+    node = graph['tasks'][name]
+    tid = node['taskId']
+    worker = current(graph, name, tasks, workers)
+    kind = 'accepted' if condition=='approved' else condition
+    require(kind in ('accepted','reported'), '不支持的证据类型')
+    base = evidence_dir(graph, tid, kind)
+    require((base/'current').exists(), f'缺少 {kind} 证据，需重新验收')
+    key = ident((base/'current').read_text())
+    raw = (base/(key+'.json')).read_bytes()
+    require(digest(raw)==key, '验收记录已被修改')
+    rec = json.loads(raw)
+    tree = Path(rec['tree'])
+    require(rec['schemaVersion']==2 and rec['kind']==kind and rec['project']==graph['project']
+            and rec['planKey']==graph['planKey'] and rec['runId']==graph['runId'] and rec['taskId']==tid
+            and rec['dispatchId']==worker['dispatchId'] and rec['specSha256']==node['specSha256']
+            and rec['needsCheck'] is False and rec['digestVersion']=='git-files-v1', '验收绑定失效或仍待核')
+    require(root(tree)==tree and repository(tree)==repository(graph['project']) and
+            candidate(tree)==(rec['head'],rec['candidateSha']), '当前候选已变化')
+    require(workspace_of(worker)==tree, '验收对象与派发工作树不一致')
+    for item in rec['inputs'] + rec['artifacts']:
+        require(item['role'] in ('input','artifact','report','snapshot_patch','snapshot_manifest')
+                and file_info(item['path'],item['role'])==item, '输入或产物摘要已变化')
+    require(rec['inputSha']==digest(encode(rec['inputs'])), '输入清单不完整')
+    binding, _ = definition(rec.get('registry'),rec.get('checkId'),tree,Path(graph['project']))
+    require(all(rec[k]==v for k,v in binding.items()), '检查定义或依赖已变化')
+    if kind=='reported':
+        reports = [a for a in rec['artifacts'] if a['role']=='report']
+        require(rec['reportValid'] is True and len(reports)==1 and useful_report(reports[0]['path']), '缺少有效报告')
+    else:
+        require(binding and (not node.get('checkId') or rec['checkId']==node['checkId'])
+                and rec['execution']=='completed' and rec['passed'] is True and type(rec['exitCode']) is int
+                and rec['exitCode']==binding['expectExit'], '任务独立检查未通过')
+    return dict(fromTask=name, taskId=tid, dispatchId=rec['dispatchId'], condition=condition,
+                acceptanceSha256=key, candidateSha=rec['candidateSha'], head=rec['head'],
+                inputSha=rec['inputSha'], checkId=rec.get('checkId'), checkVersion=rec.get('checkVersion'),
+                artifacts=rec['artifacts'])
+
+
+def request_for(graph, consumer, proof, *, persist=True):
+    node = graph['tasks'][consumer]
+    action = node['action']
+    require(action and action['action'] and action['target'] and action['unit'] and type(action['budget']) is int,
+            '动作未声明完整的 action、target、unit、budget，等待确认')
+    body = dict(project=graph['project'], planKey=graph['planKey'], runId=graph['runId'],
+                upstream=proof['taskId'], dispatchId=proof['dispatchId'], acceptanceSha256=proof['acceptanceSha256'],
+                consumer=node['taskId'], consumerSpecSha256=node['specSha256'], **action)
+    key = digest(encode(body))
+    request = dict(requestId=key, approved=False, **body)
+    if persist:
+        store(state/'requests'/(key+'.json'),encode(request))
+    return request
+
+
+def permission(req, mode):
+    key = req['requestId']
+    path = decisions/(key+'.json')
+    require(path.exists(), f'待确认动作 {req["action"]}，申请 {key}')
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and path.resolve()==path and info.st_uid in (0,os.getuid())
+            and not info.st_mode & 0o077, '决策记录归属或权限不可信')
+    grant = load(path)
+    require(grant['requestId']==key and grant['approved'] is True and ident(grant['decisionId'])
+            and type(grant['expiresAt']) is int and time.time()<grant['expiresAt']
+            and type(grant['useLimit']) is int and grant['useLimit']==1 and grant['unit']==req['unit']
+            and type(grant['maxBudget']) is int and 0 < req['budget'] <= grant['maxBudget'], '许可绑定、期限、次数或预算无效')
+    used = state/'consumed'/key
+    if mode=='receive':
+        receipt = load(used/'receipt.json')
+        require(receipt['request']==req and receipt['decision']==grant, '已消费的动作许可与当前决定不一致')
+        return
+    require(not used.exists(), '动作已预留或已使用，请先对账')
+    if mode=='launch':
+        used.parent.mkdir(parents=True,exist_ok=True)
+        # 先占用再启动。断电、调用失败或丢回执均不释放，避免自动重试重复消费。
+        used.mkdir()
+        store(used/'receipt.json',encode(dict(request=req,decision=grant,reservedAt=time.time())))
+
+
+def handoff(graph, name, tasks, workers, mode, expected_path=None):
+    node = graph['tasks'][name]
+    deps = []
+    req = None
+    for raw in node['deps']:
+        upstream, _, condition = raw.partition(':')
+        proof = verify(graph,upstream,condition or 'accepted',tasks,workers)
+        deps.append(proof)
+        if condition=='approved':
+            require(req is None,'每个动作只允许一个授权来源')
+            req = request_for(graph,name,proof,persist=mode=='prepare')
+    require(not node['action'] or req, '动作缺少 approved 前提')
+    manifest = dict(schemaVersion=1,project=graph['project'],planKey=graph['planKey'],runId=graph['runId'],
+                    consumer=node['taskId'],specSha256=node['specSha256'],dependencies=deps,request=req)
+    path = state/'handoffs'/graph['planKey']/(ident(name)+'.json')
+    if mode=='receive':
+        require(path==expected_path, '交接路径与计划不一致')
+    if mode in ('launch','receive'):
+        require(received(path,graph['runId'],node['taskId'],mode=='receive')==manifest, '上游清单已经变化')
+    if req:
+        permission(req,mode)
+    if mode=='prepare':
+        path.with_suffix('.ready').unlink(missing_ok=True)
+        store(path,encode(manifest),replace=True)
+    if mode=='receive':
+        return manifest
+    return dict(manifest=str(path),sha256=digest(encode(manifest)),
+                artifacts=[dict(a,fromTask=d['fromTask']) for d in deps for a in d['artifacts']])
+
+
+def received(path, run, task, at_destination):
+    require(path.resolve(strict=True)==path and path.parent.parent==state/'handoffs'
+            and path.suffix=='.json' and not path.stat().st_mode & 0o222, '要求受管的只读交接清单')
+    data = path.read_bytes()
+    require(path.with_suffix('.ready').read_text()==digest(data),'缺少有效的交接确认')
+    manifest = json.loads(data)
+    require(manifest['schemaVersion']==1 and manifest['planKey']==path.parent.name and
+            manifest['runId']==run and manifest['consumer']==task and manifest['dependencies'] and
+            repository(manifest['project'])==repository('.'), '项目、Run 或下游 Task 不匹配')
+    for dep in manifest['dependencies']:
+        require(dep['condition'] in ('reported','accepted','approved') and dep['head'] and
+                dep['candidateSha'] and dep['acceptanceSha256'], '缺少有效的上游绑定')
+        if dep['condition']=='reported':
+            require(any(x['role']=='report' for x in dep['artifacts']), '缺少指定的报告')
+        for item in dep['artifacts']:
+            require(item['role'] in ('artifact','report','snapshot_patch','snapshot_manifest')
+                    and file_info(item['path'],item['role'])==item,'当前环境无法核实上游产物')
+            if at_destination and item['role']=='snapshot_manifest':
+                baseline = load(Path(item['path']))
+                require(baseline['head']==dep['head'] and baseline['candidateSha']==dep['candidateSha']
+                        and git('.', 'rev-parse', 'HEAD').strip().decode()==dep['head'],
+                        '补丁与工作树基线不同，需单独核实')
+    return manifest
+
+
+def internal():
+    if args[0]=='_launch':
+        _, filename, run, tid, retry = args
+        task = task_for(run,tid)
+        require(Path(filename).resolve()==state/'tasks'/(tid+'.json'), 'Task 记录路径不一致')
+        graph = graph_for(task)
+        node = graph['tasks'][task['name']]
+        require(root('.')==Path(graph['project']), '执行项目不一致')
+        if node['deps'] or node['action']:
+            handoff(graph,task['name'],remote_list(run,'tasks'),remote_list(run,'workers'),'launch')
+        return
+    _, filename, name, mode, task_file, worker_file = args
+    graph = load(Path(filename))
+    tasks, workers = load(Path(task_file))['result']['tasks'], load(Path(worker_file))['result']['workers']
+    if mode=='prepare':
+        print(json.dumps(handoff(graph,name,tasks,workers,mode)))
+    else:
+        verify(graph,name,mode,tasks,workers)
+
+
+def main():
+    if args and args[0] in ('_inspect','_launch'):
+        return internal()
+    parser = argparse.ArgumentParser(prog='orca-accept',allow_abbrev=False,
+        description='验收冻结的 Git 候选或独立记录报告。approved 仅生成动作申请，批准人文字只作备注。')
+    parser.add_argument('--kind',choices=['accepted','reported','approved'],default='accepted')
+    for arg in ('--run','--task'):
+        parser.add_argument(arg,required=True)
+    parser.add_argument('--dispatch',help='写入验收、报告或动作申请时必填')
+    parser.add_argument('--verify-handoff',type=Path,help='作为下游，在实际环境只读复核清单和产物')
+    for arg in ('--check-id','--registry','--tree','--spec-sha','--report-file','--approve-by','--action','--consumer','--target','--unit'):
+        parser.add_argument(arg)
+    parser.add_argument('--budget',type=int)
+    parser.add_argument('--timeout',type=int,default=1800)
+    parser.add_argument('--snapshot-tree',action='store_true')
+    parser.add_argument('--json',action='store_true')
+    parser.add_argument('--input',action='append',default=[])
+    parser.add_argument('--artifact',action='append',default=[])
+    a = parser.parse_args(args)
+    if a.verify_handoff:
+        task = task_for(a.run,a.task)
+        graph = graph_for(task)
+        current_manifest = handoff(graph,task['name'],remote_list(a.run,'tasks'),remote_list(a.run,'workers'),
+                                   'receive',a.verify_handoff)
+        print(json.dumps(current_manifest))
+        return
+    require(a.dispatch, '缺少 --dispatch')
+    task = task_for(a.run,a.task)
+    graph = graph_for(task)
+    name = task['name']
+    node = graph['tasks'][name]
+    project = Path(graph['project'])
+    require(not a.spec_sha or a.spec_sha==node['specSha256'],'说明摘要不一致')
+    tasks,workers = remote_list(a.run,'tasks'),remote_list(a.run,'workers')
+    worker = current(graph,name,tasks,workers)
+    require(worker['dispatchId']==a.dispatch,'当前 Dispatch 不匹配')
+    if a.kind=='approved':
+        proof = verify(graph,name,'approved',tasks,workers)
+        require(a.action,'缺少 --action')
+        if a.consumer:
+            found = [k for k,v in graph['tasks'].items() if v['taskId']==a.consumer and name+':approved' in v['deps']]
+            require(len(found)==1,'未找到匹配的下游 Task')
+            req = request_for(graph,found[0],proof)
+            require(all(req[k]==getattr(a,k) for k in ('action','target','budget','unit')), '动作与计划不匹配')
+        else:
+            req = dict(approved=False, action=a.action, budget=a.budget, upstream=a.task, runId=a.run,
+                       reason='需明确消费者、目标和单位后申请许可')
+            store(state/'requests'/('pending-'+digest(encode(req))+'.json'),encode(req))
+        print(json.dumps(dict(req,remark=a.approve_by),ensure_ascii=False))
+        return
+    require(a.timeout>0, '超时必须为正整数')
+    require(a.tree or a.kind=='reported','代码验收必须提供 --tree')
+    tree = root(a.tree) if a.tree else workspace_of(worker)
+    require(repository(tree)==repository(project),'候选来自其他项目')
+    require(workspace_of(worker)==tree, '验收对象与派发工作树不一致')
+    if a.kind=='accepted':
+        require(a.registry and a.check_id,'需要 --registry 与 --check-id')
+        require(not node.get('checkId') or node['checkId']==a.check_id,'与计划约定的检查不一致')
+    else:
+        require(a.report_file,'报告验收需要 --report-file')
+    require(bool(a.registry)==bool(a.check_id),'检查编号与注册表需成对提供')
+    binding,argv = definition(a.registry,a.check_id,tree,project)
+    inputs = [file_info(p,'input') for p in a.input]
+    arts = [file_info(p,'artifact') for p in a.artifact]
+    if a.report_file:
+        arts.append(file_info(a.report_file,'report'))
+    valid = bool(a.report_file and useful_report(a.report_file))
+    changes = change_set(tree)
+    with tempfile.TemporaryDirectory(prefix='ak-check-') as tmp:
+        copy = Path(tmp)/'candidate'
+        copy.mkdir()
+        head,sha = candidate(tree,copy,changes[2])
+        result = run_check(argv,copy,a.timeout) if argv else dict(exitCode=None,execution='skipped')
+    passed = a.kind=='accepted' and result['execution']=='completed' and result['exitCode']==binding['expectExit']
+    success = passed if a.kind=='accepted' else valid
+    verdict = ('passed' if passed else 'failed') if a.kind=='accepted' else ('reported' if valid else 'invalid_report')
+    rec = dict(schemaVersion=2,digestVersion='git-files-v1', kind=a.kind,project=str(project),tree=str(tree),
+               runId=a.run,taskId=a.task,dispatchId=a.dispatch,planKey=graph['planKey'],specSha256=node['specSha256'],
+               head=head,candidateSha=sha,inputs=inputs,inputSha=digest(encode(inputs)),passed=passed,
+               reportValid=valid,verdict=verdict,artifacts=arts,needsCheck=bool(changes[2]),
+               createdAt=datetime.datetime.now(datetime.timezone.utc).isoformat(), **binding,**result)
+    if a.snapshot_tree:
+        snapshot(tree,rec,changes)
+    require(candidate(tree)==(head,sha) and change_set(tree)==changes
+            and all(file_info(f['path'],f['role'])==f for f in inputs+arts)
+            and definition(a.registry,a.check_id,tree,project)[0]==binding,'检查期间候选、输入、产物或定义发生变化')
+    require(current(graph,name,remote_list(a.run,'tasks'),remote_list(a.run,'workers'))['dispatchId']==a.dispatch,
+            '检查期间 Dispatch 发生变化')
+    base = evidence_dir(graph,a.task,a.kind)
+    data = encode(rec)
+    key = digest(data)
+    path = base/(key+'.json')
+    store(path,data)
+    store(base/'current',key.encode(),replace=True)
+    print(json.dumps(dict(rec,recordPath=str(path),recordSha256=key),ensure_ascii=True) if a.json
+          else f'orca-accept: {a.task} {verdict} exit={result["exitCode"]} -> {path}')
+    if not success:
+        sys.exit(4)
+
+
+try:
+    main()
+except (ValueError,KeyError,TypeError,IndexError,StopIteration,AttributeError) as exc:
+    sys.exit(f'orca-accept: 验收条件不满足或字段缺失：{exc}')
+except (OSError,subprocess.SubprocessError) as exc:
+    print(f'orca-accept: 无法确认状态：{exc}',file=sys.stderr)
+    sys.exit(2)
 PY
-rc=$?
-if [ "$rc" -ne 0 ] && [ "$rc" -ne 4 ]; then
-  rm -f -- "$out_tmp"
-  exit "$rc"
-fi
-chmod 600 "$out_tmp" 2>/dev/null || true
-cp -- "$out_tmp" "$ACC_DIR/${TASK_ID}-${DISPATCH_ID}.json" 2>/dev/null || true
-chmod 600 "$ACC_DIR/${TASK_ID}-${DISPATCH_ID}.json" 2>/dev/null || true
-mv -f -- "$out_tmp" "$ACC_DIR/$TASK_ID.json" || { rm -f -- "$out_tmp"; fail2 "写入验收记录失败"; }
-
-if [ "$JSON_OUT" -eq 1 ]; then
-  cat -- "$ACC_DIR/$TASK_ID.json"
-else
-  v="$(jq -r '.verdict' "$ACC_DIR/$TASK_ID.json")"
-  printf 'orca-accept: task=%s dispatch=%s kind=%s verdict=%s exit=%s -> %s\n' \
-    "$TASK_ID" "$DISPATCH_ID" "$KIND" "$v" "$(jq -r '.exitCode // "-"' "$ACC_DIR/$TASK_ID.json")" "$ACC_DIR/$TASK_ID.json"
-fi
-exit "$rc"

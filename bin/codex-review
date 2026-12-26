@@ -7,10 +7,10 @@
 #     调用前与写回前各核验一次漂移，Git/读文件错误直接失败。
 #   - 合并提交显式与第一父提交比较，不再误当空集；未覆盖改动在空集前也先报告。
 #   - 凭据类文件（如 .env / *.pem / *.key）进清单与升档判定、计入摘要，但内容不写入补丁和简报。
-#   - 锁内同一范围只允许一轮在途审查；封存周期只读归档，新周期用空轮次表；
+#   - 锁内同一任务（跨审查范围）只允许一轮在途审查；封存周期只读归档，新周期用空轮次表；
 #     调用尝试（attempts）与有效审查轮次（rounds）分账，调用失败或漂移不抹掉上次有效发现。
 #   - 使用同一份 schemas/review.json 做运行时 Schema 校验；拒绝空白证据、重复/未知引用、
-#     无改动硬标 fixed、错误 file:line 引用；支持 false_positive 并保存独立反证。
+#     无改动硬标 fixed、错误 file:line 引用；fixed 和 false_positive 都需在受信检查上复算。
 #
 # 用法：
 #   codex-review [选项]                 # 未提交改动（含未跟踪文件）
@@ -22,18 +22,22 @@
 # 选项：
 #   --model <slug>      覆盖 models.env 的 AK_REVIEW_MODEL
 #   --effort <level>    覆盖本次请求档位（默认 AK_REVIEW_EFFORT）
-#   --critical          本次手动走深审档
+#   --critical          本次至少走深审档，保留更高的请求档位
 #   --allow-empty       预先允许无改动（只有明确批准的空任务才用）
 #   --task-id <id>      绑定逻辑任务 ID（用于区分同一工作树上的不同逻辑任务）
+#   --repro-check <path>  显式指定可信仓外检查程序（绝对路径，两轮须一致）。
+#                         在本轮只读变更文本副本中运行，stdin 为原 BLOCKER JSON。
+#                         退出 1 已复现，0 未触发，其他值待核。永不执行模型给出的命令。
 #   --round <n>         强制指定轮次（仅本人终端 + AK_HUMAN_OVERRIDE=1）
 #   --reset             归档旧周期并从第 1 轮重开（仅本人终端 + AK_HUMAN_OVERRIDE=1）
+#   --verify            交付前核对已封存的通过结论。沿用相同范围、任务和复现检查，不调用模型
 #   --json              只输出结果 JSON，诊断全部走 stderr
 #   --timeout <sec>     默认 3600
 #   -h, --help
 #
 # 注：还有一个仅供本人使用的开关，故意不写进本帮助。见脚本内 HUMAN_OVERRIDE 段。
 #
-# 退出码：0 通过；2 参数/Git/并发忙/调用/协议错误（未得到可用结论）；3 超时；
+# 退出码：0 通过；2 待核/参数/Git/并发忙/调用/协议错误（未得到可用结论）；3 超时；
 #         4 有 BLOCKER 待修；5 两轮未过需人工拍板；6 本人覆盖开关被拒。
 
 set -uo pipefail
@@ -48,6 +52,8 @@ MODE="uncommitted"
 BASE=""
 COMMIT=""
 TASK_ID=""
+REPRO_CHECK=""
+VERIFY=0
 ROUND=""
 RESET=0
 JSON_ONLY=0
@@ -90,8 +96,10 @@ while [ $# -gt 0 ]; do
     --effort) [ $# -ge 2 ] || die "--effort 需要参数"; EFFORT_OVERRIDE="$2"; shift 2 ;;
     --critical) CRITICAL=1; shift ;;
     --allow-empty) ALLOW_EMPTY=1; shift ;;
+    --repro-check) [ $# -ge 2 ] || die "--repro-check 需要参数"; REPRO_CHECK="$2"; shift 2 ;;
     --round) [ $# -ge 2 ] || die "--round 需要参数"; ROUND="$2"; shift 2 ;;
     --reset) RESET=1; shift ;;
+    --verify) VERIFY=1; shift ;;
     --json) JSON_ONLY=1; shift ;;
     --timeout) [ $# -ge 2 ] || die "--timeout 需要参数"; TIMEOUT="$2"; shift 2 ;;
     --no-escalate)
@@ -136,7 +144,12 @@ git -C "$INVOKE_DIR" rev-parse --git-dir >/dev/null 2>&1 || die "$INVOKE_DIR 不
 REPO="$(ak_worktree_root "$INVOKE_DIR")" || protocol "取不到 Git 工作树根目录：$INVOKE_DIR"
 PROJECT_ID="$(cd "$REPO" && cd "$(git -C "$REPO" rev-parse --git-common-dir)" && pwd -P)"
 
-command -v codex >/dev/null 2>&1 || die "找不到 codex"
+if [ -n "$REPRO_CHECK" ]; then
+  [[ "$REPRO_CHECK" = /* && -f "$REPRO_CHECK" && -x "$REPRO_CHECK" ]] || protocol "--repro-check 需要绝对可执行文件路径"
+  REPRO_CHECK="$(realpath -e -- "$REPRO_CHECK")" || protocol "检查程序路径不可读"
+  [[ "$REPRO_CHECK" != "$REPO"/* && "$REPRO_CHECK" != "$PROJECT_ID"/* ]] || protocol "请把可信检查程序放在工作树以外"
+fi
+
 command -v jq >/dev/null 2>&1 || die "找不到 jq"
 command -v flock >/dev/null 2>&1 || die "找不到 flock（util-linux）。并发保护靠它，装好再用"
 command -v sha256sum >/dev/null 2>&1 || die "找不到 sha256sum"
@@ -159,399 +172,229 @@ cleanup_all() {
 }
 trap cleanup_all EXIT
 
-# ---- 单一冻结快照：同一份读取生成文件清单、补丁（脱敏凭据）、二进制摘要与指纹 ---
+# ---- 先按 Git 的 NUL 路径和两端状态划定范围，再导出允许的补丁及证据副本 -----
 capture_snapshot() { # <out_dir> <digest_only:0|1>
   local out_dir="$1" digest_only="${2:-0}"
   mkdir -p "$out_dir" || return 2
-  python3 - "$REPO" "$MODE" "$BASE" "$COMMIT" "$out_dir" "$digest_only" <<'PY'
-import hashlib, json, os, re, subprocess, sys
+  python3 -I - "$REPO" "$MODE" "$BASE" "$COMMIT" "$out_dir" "$digest_only" 3< <(ak_secret_policy_py) <<'PY'
+import hashlib, json, os, stat, subprocess, sys
+from pathlib import Path
 
-repo, mode, base, commit, out_dir, digest_only_s = sys.argv[1:7]
-digest_only = (digest_only_s == "1")
+exec(os.fdopen(3).read())  # 来自可信的 lib.sh，审查与验收使用同一保护策略
+repo, mode, base, commit, out_dir, digest_only = sys.argv[1:]
+out = Path(out_dir)
 
-SECRET_EXEMPT = re.compile(r'(^|/)(\.env\.(example|sample|template|dist)|[^/]+\.(example|sample|template))$', re.I)
-SECRET_RE = re.compile(
-    r'(^|/)\.env(\.[^/]+)?$|'
-    r'(^|/)(id_rsa|id_ed25519|id_ecdsa|id_dsa)(\.[^/]+)?$|'
-    r'(^|/)(credentials|secrets?)\.(json|ya?ml|toml|env|ini|conf)$|'
-    r'\.(pem|key|p12|pfx|jks)$',
-    re.I,
-)
+def git(*args, allowed=(0,)):
+    p = subprocess.run(["git", "-C", repo, "--no-pager", "-c", "color.ui=false", *args],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode not in allowed:
+        sys.exit(f"codex-review: git {args[0]} 失败（exit {p.returncode}），拒绝生成不完整证据")
+    return p.stdout
 
-def is_secret(rel):
-    if SECRET_EXEMPT.search(rel):
-        return False
-    return bool(SECRET_RE.search(rel))
+def oid(*args):
+    return git(*args).decode("ascii").strip()
 
-def git_run(args, allow_rc=(0,), text=False):
-    proc = subprocess.run(
-        ["git", "-C", repo, "--no-pager", "-c", "color.ui=false"] + args,
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    )
-    if proc.returncode not in allow_rc:
-        err = proc.stderr.decode("utf-8", errors="replace")[-2000:]
-        sys.stderr.write(f"codex-review: git 命令失败：git {' '.join(args)}（exit {proc.returncode}）\n{err}\n")
-        sys.exit(2)
-    return proc.stdout.decode("utf-8", errors="replace") if text else proc.stdout
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
 
-def git_has_head():
-    p = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "HEAD"],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return p.returncode == 0
+def encode(obj):
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8") + b"\n"
 
-def parse_name_status_z(raw):
-    parts = raw.split(b"\0")
-    i = 0
-    paths = []
-    deleted = set()
-    while i < len(parts):
-        st_b = parts[i]
-        i += 1
-        if not st_b:
-            continue
-        st = st_b.decode("utf-8", errors="surrogateescape")
-        if st.startswith(("R", "C")):
-            if i + 1 >= len(parts):
-                sys.stderr.write("codex-review: 解析 git name-status 失败\n")
-                sys.exit(2)
-            p1 = parts[i].decode("utf-8", errors="surrogateescape")
-            p2 = parts[i + 1].decode("utf-8", errors="surrogateescape")
-            i += 2
-            paths.extend([p1, p2])
-            if st.startswith("R"):
-                deleted.add(p1)
-        else:
-            if i >= len(parts):
-                sys.stderr.write("codex-review: 解析 git name-status 失败\n")
-                sys.exit(2)
-            p1 = parts[i].decode("utf-8", errors="surrogateescape")
-            i += 1
-            paths.append(p1)
-            if st.startswith("D"):
-                deleted.add(p1)
-    return paths, deleted
+def paths(raw):
+    return [x.decode("utf-8") for x in raw.split(b"\0") if x]
 
-def parse_numstat_binary_z(raw):
-    # git diff --numstat -z: "<add>\t<del>\t<path>\0" or rename "<add>\t<del>\t\0<old>\0<new>\0"
-    bins = set()
-    parts = raw.split(b"\0")
-    i = 0
-    while i < len(parts):
-        tok = parts[i]
-        i += 1
-        if not tok:
-            continue
-        cols = tok.split(b"\t", 2)
-        if len(cols) < 3:
-            continue
-        is_bin = (cols[0] == b"-" and cols[1] == b"-")
-        if cols[2] == b"":
-            if i + 1 < len(parts):
-                p1 = parts[i].decode("utf-8", errors="surrogateescape")
-                p2 = parts[i + 1].decode("utf-8", errors="surrogateescape")
-                i += 2
-                if is_bin:
-                    bins.add(p2)
-        else:
-            p = cols[2].decode("utf-8", errors="surrogateescape")
-            if is_bin:
-                bins.add(p)
-    return bins
+def check_path(rel):
+    if any(c in rel for c in "\n\r") or any(part in ("", ".", "..", ".git") for part in rel.split("/")):
+        sys.exit(f"codex-review: 不支持的候选路径 {rel!r}")
 
-def parse_nul_list(raw):
-    return [x.decode("utf-8", errors="surrogateescape") for x in raw.split(b"\0") if x]
+def empty_tree():
+    return oid("hash-object", "-t", "tree", "/dev/null")
 
-def is_binary_bytes(data):
-    return b"\0" in data[:8192]
+def head_or_empty():
+    value = git("rev-parse", "--verify", "-q", "HEAD", allowed=(0, 1))
+    if value:
+        return value.decode().strip()
+    ref = oid("symbolic-ref", "HEAD")
+    if git("show-ref", "--verify", ref, allowed=(0, 1, 128)):
+        sys.exit("codex-review: HEAD 解析失败")
+    return empty_tree()
 
-def hash_file_or_blob(rel, from_mode, commit_ref=None):
-    # 返回 (bytes_len, sha256, is_binary, raw_bytes_or_none)
-    if from_mode == "staged":
-        # 读暂存区 blob
-        p = subprocess.run(["git", "-C", repo, "show", f":{rel}"],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if p.returncode != 0:
-            return (0, "DELETED", False, None)
-        data = p.stdout
-        return (len(data), hashlib.sha256(data).hexdigest(), is_binary_bytes(data), data)
-    elif from_mode == "commit":
-        p = subprocess.run(["git", "-C", repo, "show", f"{commit_ref}:{rel}"],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if p.returncode != 0:
-            return (0, "DELETED", False, None)
-        data = p.stdout
-        return (len(data), hashlib.sha256(data).hexdigest(), is_binary_bytes(data), data)
-    else:
-        full = os.path.join(repo, rel)
-        if os.path.islink(full):
-            tgt = os.readlink(full).encode("utf-8", errors="surrogateescape")
-            return (len(tgt), hashlib.sha256(b"SYMLINK:" + tgt).hexdigest(), False, tgt)
-        if not os.path.isfile(full):
-            return (0, "DELETED", False, None)
-        try:
-            data = open(full, "rb").read()
-        except OSError as exc:
-            sys.stderr.write(f"codex-review: 读取候选文件失败：{rel}（{exc}）\n")
-            sys.exit(2)
-        return (len(data), hashlib.sha256(data).hexdigest(), is_binary_bytes(data), data)
-
-def make_redacted_stub(rel, size, digest):
-    return (
-        f"diff --git a/{rel} b/{rel}\n"
-        f"--- [REDACTED SECRET FILE: {rel}]\n"
-        f"+++ [REDACTED SECRET FILE: {rel}] (sha256={digest}, bytes={size})\n"
-        f"# 凭据/密钥类文件内容已从保存的补丁与模型简报中脱敏省略，请人工核对。\n"
-    ).encode("utf-8")
-
-def filter_patch_for_secrets(patch_bytes, secret_meta):
-    if not secret_meta or not patch_bytes:
-        return patch_bytes
-    # 按 "diff --git " 分段；命中凭据路径的整段替换为脱敏占位
-    out = bytearray()
-    lines = patch_bytes.splitlines(keepends=True)
-    cur_header = None
-    cur_buf = []
-    cur_secret = None
-    diff_hdr_re = re.compile(rb'^diff --git a/(.+?) b/(.+?)\r?\n$')
-
-    def flush():
-        if not cur_buf:
-            return
-        if cur_secret is not None:
-            size, dig = secret_meta[cur_secret]
-            out.extend(make_redacted_stub(cur_secret, size, dig))
-        else:
-            out.extend(b"".join(cur_buf))
-
-    for ln in lines:
-        if ln.startswith(b"diff --git "):
-            flush()
-            cur_buf = [ln]
-            cur_secret = None
-            m = diff_hdr_re.match(ln)
-            if m:
-                p1 = m.group(1).decode("utf-8", errors="surrogateescape").strip('"')
-                p2 = m.group(2).decode("utf-8", errors="surrogateescape").strip('"')
-                for cand in (p2, p1):
-                    if cand in secret_meta:
-                        cur_secret = cand
-                        break
-        else:
-            cur_buf.append(ln)
-    flush()
-    return bytes(out)
-
-all_paths = []
-deleted_paths = set()
-binary_paths = set()
+diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
 uncovered = []
-patch_chunks = []
-raw_digest_hasher = hashlib.sha256()
-baseline_meta = {"mode": mode}
-
-if mode == "uncommitted":
-    scope_label = "未提交改动（含未跟踪文件）"
-    if git_has_head():
-        head_oid = git_run(["rev-parse", "HEAD"], text=True).strip()
-        range_label = "HEAD"
-        base_ref = "HEAD"
-    else:
-        head_oid = git_run(["hash-object", "-t", "tree", "/dev/null"], text=True).strip()
-        range_label = head_oid
-        base_ref = head_oid
-    baseline_meta["base_oid"] = head_oid
-    p_list, del_set = parse_name_status_z(git_run(["diff", "--name-status", "-z", base_ref]))
-    all_paths.extend(p_list)
-    deleted_paths.update(del_set)
-    binary_paths.update(parse_numstat_binary_z(git_run(["diff", "--numstat", "-z", base_ref])))
-    diff_tracked = git_run(["diff", base_ref, "--"])
-    patch_chunks.append(("tracked", diff_tracked))
-    untracked = sorted(parse_nul_list(git_run(["ls-files", "--others", "--exclude-standard", "-z"])))
-    all_paths.extend(untracked)
-    for u in untracked:
-        udiff = git_run(["diff", "--no-index", "--no-color", "--", "/dev/null", u], allow_rc=(0, 1))
-        patch_chunks.append(("untracked:" + u, udiff))
-    content_source = "worktree"
-
-elif mode == "staged":
-    scope_label = "暂存区改动"
-    range_label = "staged"
-    head_oid = git_run(["rev-parse", "HEAD"], text=True).strip() if git_has_head() else "NO_HEAD"
-    baseline_meta["head_oid"] = head_oid
-    p_list, del_set = parse_name_status_z(git_run(["diff", "--name-status", "-z", "--cached"]))
-    all_paths.extend(p_list)
-    deleted_paths.update(del_set)
-    binary_paths.update(parse_numstat_binary_z(git_run(["diff", "--numstat", "-z", "--cached"])))
-    patch_chunks.append(("staged", git_run(["diff", "--cached", "--"])))
-    # 未暂存/未跟踪作为未覆盖项
-    if git_has_head():
-        u1, _ = parse_name_status_z(git_run(["diff", "--name-status", "-z"]))
-        uncovered.extend(u1)
-    uncovered.extend(parse_nul_list(git_run(["ls-files", "--others", "--exclude-standard", "-z"])))
-    content_source = "staged"
-
-elif mode == "base":
-    # 验证 base 和 HEAD
-    p_base = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", f"{base}^{{commit}}"],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if p_base.returncode != 0:
-        sys.stderr.write(f"codex-review: base 不存在：{base}\n")
-        sys.exit(1)
-    if not git_has_head():
-        sys.stderr.write(f"codex-review: 当前分支还没有提交，无法与 {base} 比较\n")
-        sys.exit(1)
-    mb = git_run(["merge-base", base, "HEAD"], text=True).strip()
-    head_oid = git_run(["rev-parse", "HEAD"], text=True).strip()
-    range_label = f"{mb}...HEAD"
-    scope_label = f"相对 {base} 的已提交改动 + 未提交改动"
-    baseline_meta.update({"base": base, "merge_base": mb, "head_oid": head_oid})
-    p1, d1 = parse_name_status_z(git_run(["diff", "--name-status", "-z", f"{mb}...HEAD"]))
-    all_paths.extend(p1); deleted_paths.update(d1)
-    binary_paths.update(parse_numstat_binary_z(git_run(["diff", "--numstat", "-z", f"{mb}...HEAD"])))
-    patch_chunks.append(("branch", git_run(["diff", f"{mb}...HEAD", "--"])))
-    p2, d2 = parse_name_status_z(git_run(["diff", "--name-status", "-z", "HEAD"]))
-    all_paths.extend(p2); deleted_paths.update(d2)
-    binary_paths.update(parse_numstat_binary_z(git_run(["diff", "--numstat", "-z", "HEAD"])))
-    patch_chunks.append(("worktree", git_run(["diff", "HEAD", "--"])))
-    untracked = sorted(parse_nul_list(git_run(["ls-files", "--others", "--exclude-standard", "-z"])))
-    all_paths.extend(untracked)
-    for u in untracked:
-        udiff = git_run(["diff", "--no-index", "--no-color", "--", "/dev/null", u], allow_rc=(0, 1))
-        patch_chunks.append(("untracked:" + u, udiff))
-    content_source = "worktree"
-
-elif mode == "commit":
-    p_c = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", f"{commit}^{{commit}}"],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if p_c.returncode != 0:
-        sys.stderr.write(f"codex-review: commit 不存在：{commit}\n")
-        sys.exit(1)
-    commit_oid = p_c.stdout.decode("utf-8").strip()
-    parents_line = git_run(["rev-list", "--parents", "-n", "1", commit_oid], text=True).strip().split()
-    parents = parents_line[1:]
+untracked = []
+baseline = {"mode": mode}
+if mode == "commit":
+    target = oid("rev-parse", "--verify", "--end-of-options", commit + "^{commit}")
+    parents = oid("rev-list", "--parents", "-n", "1", target).split()[1:]
+    start = parents[0] if parents else empty_tree()
     range_label = commit
-    baseline_meta.update({"commit": commit, "commit_oid": commit_oid, "parents": parents})
-    if len(parents) >= 2:
-        scope_label = f"合并提交 {commit}（相对第一父提交 {parents[0][:10]}）"
-        p1, d1 = parse_name_status_z(git_run(["diff-tree", "-m", "--first-parent", "-r", "--no-commit-id", "--name-status", "-z", commit_oid]))
-        all_paths.extend(p1); deleted_paths.update(d1)
-        binary_paths.update(parse_numstat_binary_z(git_run(["diff-tree", "-m", "--first-parent", "-r", "--no-commit-id", "--numstat", "-z", commit_oid])))
-        patch_chunks.append(("merge", git_run(["show", "-m", "--first-parent", "--format=", commit_oid, "--"])))
-    else:
-        scope_label = f"提交 {commit}"
-        p1, d1 = parse_name_status_z(git_run(["diff-tree", "--root", "-r", "--no-commit-id", "--name-status", "-z", commit_oid]))
-        all_paths.extend(p1); deleted_paths.update(d1)
-        binary_paths.update(parse_numstat_binary_z(git_run(["diff-tree", "--root", "-r", "--no-commit-id", "--numstat", "-z", commit_oid])))
-        patch_chunks.append(("commit", git_run(["show", "--format=", commit_oid, "--"])))
-    if git_has_head():
-        u1, _ = parse_name_status_z(git_run(["diff", "--name-status", "-z", "HEAD"]))
-        uncovered.extend(u1)
-    uncovered.extend(parse_nul_list(git_run(["ls-files", "--others", "--exclude-standard", "-z"])))
-    content_source = "commit"
+    scope_label = f"合并提交 {commit}（相对第一父提交 {start[:10]}）" if len(parents) > 1 else f"提交 {commit}"
+    baseline.update(commit_oid=target, parents=parents)
+    refs = [start, target]
+    uncovered = paths(git(*diff, "--name-only", "-z", head_or_empty(), "--"))
+elif mode == "staged":
+    start = head_or_empty()
+    range_label = "staged"
+    scope_label = "暂存区改动"
+    refs = ["--cached", start]
+    uncovered = paths(git(*diff, "--name-only", "-z", "--"))
+elif mode == "base":
+    base_oid = oid("rev-parse", "--verify", "--end-of-options", base + "^{commit}")
+    head = oid("rev-parse", "--verify", "HEAD")
+    start = oid("merge-base", base_oid, head)
+    range_label = f"{start}...HEAD"
+    scope_label = f"相对 {base} 的已提交改动 + 未提交改动"
+    baseline.update(base=base, head_oid=head)
+    refs = [start]
 else:
-    sys.stderr.write(f"codex-review: 未知模式 {mode}\n")
-    sys.exit(1)
+    start = head_or_empty()
+    range_label = "HEAD"
+    scope_label = "未提交改动（含未跟踪文件）"
+    refs = [start]
+baseline["base_oid"] = start
+others = paths(git("ls-files", "--others", "--exclude-standard", "-z"))
+if mode in ("staged", "commit"):
+    uncovered.extend(others)
+else:
+    untracked = others
 
-unique_files = sorted(set(p for p in all_paths if p))
-unique_uncovered = sorted(set(p for p in uncovered if p))
+# 不解析补丁文本。显式使用重命名检测，防止关闭 diff.renames 后漏掉保护路径的另一端。
+status = paths(git(*diff, "--name-status", "-z", "-M", "-C", "--find-copies-harder", *refs, "--"))
+changed, deleted, protected, added = set(), set(), set(), set(untracked)
+rows = iter(status)
+for action in rows:
+    old = next(rows)
+    new = next(rows) if action[0] in "RC" else old
+    if action[0] not in "ACDMRT":
+        sys.exit(f"codex-review: 未解决的 Git 状态 {action}")
+    changed.update((old, new))
+    if action[0] in "DR":
+        deleted.add(old)
+    if action[0] == "A":
+        added.add(new)
+    if is_secret(old) or is_secret(new):
+        protected.update((old, new))
+# 未暂存的重命名可能被 Git 拆成删除 + 未跟踪，无法证明对应关系时保守排除。
+changed.update(untracked)
+deleted.difference_update(untracked)
+protected.update(p for p in untracked if is_secret(p))
+if protected & deleted:
+    protected.update(added)
+if protected & added:
+    protected.update(deleted)
+files = sorted(changed)
+for rel in files:
+    check_path(rel)
+binary_paths = set()
+for row in paths(git(*diff, "--no-renames", "--numstat", "-z", *refs, "--")):
+    a, d, path = row.split("\t", 2)
+    if a == "-" or d == "-":
+        binary_paths.add(path)
 
-# 逐文件读取实际字节摘要，同时识别凭据与二进制文件（全部在同一次快照中完成）
-secret_meta = {}
-binary_list = []
-file_hashes = {}
-commit_ref = baseline_meta.get("commit_oid")
-for rel in unique_files:
-    size, digest, is_bin, _ = hash_file_or_blob(rel, content_source, commit_ref)
-    file_hashes[rel] = {"bytes": size, "sha256": digest}
-    if is_secret(rel):
-        secret_meta[rel] = (size, digest)
-    if is_bin or rel in binary_paths:
-        binary_list.append({"path": rel, "bytes": size, "sha256": digest, "source": content_source})
+def read_file(rel):
+    if mode == "staged":
+        return git("show", f":{rel}")
+    if mode == "commit":
+        return git("show", f"{target}:{rel}")
+    path = Path(repo) / rel
+    if path.parent.resolve(strict=True) != path.parent:
+        sys.exit(f"codex-review: 候选路径经由软链 {rel}")
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        return os.fsencode(os.readlink(path))
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(f"codex-review: 候选不是普通文件 {rel}")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
+        return f.read()
 
-# 计算冻结快照摘要（涵盖基准对象、完整路径清单、每文件真实内容哈希与原始未脱敏补丁）
-raw_digest_hasher.update(json.dumps(baseline_meta, sort_keys=True).encode("utf-8"))
-raw_digest_hasher.update(b"\0FILES\0")
-for rel in unique_files:
-    info = file_hashes[rel]
-    raw_digest_hasher.update(f"{rel}\t{info['bytes']}\t{info['sha256']}\n".encode("utf-8", errors="surrogateescape"))
-raw_digest_hasher.update(b"\0PATCH\0")
-for tag, chunk in patch_chunks:
-    raw_digest_hasher.update(tag.encode("utf-8", errors="surrogateescape") + b"\0")
-    raw_digest_hasher.update(chunk)
+manifest, binaries = {}, []
+candidate = out / "candidate"
+if digest_only == "0":
+    candidate.mkdir()
+for rel in files:
+    data = b"" if rel in deleted else read_file(rel)
+    digest = "DELETED" if rel in deleted else sha(data)
+    if b"\0" in data[:8192]:
+        binary_paths.add(rel)
+    info = {"bytes": len(data), "sha256": digest}
+    manifest[rel] = info
+    if rel in binary_paths:
+        binaries.append(dict(info, path=rel, source=mode))
+    if rel in protected or rel in binary_paths or rel in deleted:
+        continue
+    if digest_only == "0":
+        dest = candidate / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        dest.chmod(0o400)
 
-candidate_sha = raw_digest_hasher.hexdigest()
-
-if digest_only:
-    open(os.path.join(out_dir, "digest.txt"), "w", encoding="utf-8").write(candidate_sha + "\n")
+# 仅允许已检查的字面路径，排除目录替换时可能被正向 pathspec 覆盖的敏感子项。
+omitted = protected | binary_paths
+allow = sorted(changed - omitted - set(untracked))
+patch = bytearray()
+if allow:
+    includes = [":(top,literal)" + p for p in allow]
+    excludes = [":(top,literal,exclude)" + p for p in sorted(omitted)]
+    patch.extend(git(*diff, "--no-renames", *refs, "--", *includes, *excludes))
+for rel in sorted(set(untracked) - omitted):
+    patch.extend(git(*diff, "--no-index", "--", "/dev/null", rel, allowed=(0, 1)))
+for rel in sorted(omitted):
+    label = "REDACTED SECRET FILE" if rel in protected else "BINARY FILE"
+    patch.extend(f"# [{label}: {rel}] sha256={manifest[rel]['sha256']}\n".encode())
+fingerprint = {"baseline": baseline, "files": manifest, "status": status, "untracked": sorted(untracked),
+               "redacted": sorted(protected), "binary": binaries, "patch_sha256": sha(patch)}
+candidate_sha = sha(encode(fingerprint))
+(out / "digest.txt").write_text(candidate_sha + "\n")
+if digest_only == "1":
     sys.exit(0)
 
-# 生成保存给模型的补丁（凭据内容脱敏，只保留路径与哈希占位）
-final_patch = bytearray()
-for tag, chunk in patch_chunks:
-    if tag.startswith("untracked:"):
-        u = tag.split(":", 1)[1]
-        if u in secret_meta:
-            sz, dig = secret_meta[u]
-            final_patch.extend(make_redacted_stub(u, sz, dig))
-        else:
-            final_patch.extend(chunk)
-    else:
-        final_patch.extend(filter_patch_for_secrets(chunk, secret_meta))
-
-open(os.path.join(out_dir, "diff.patch"), "wb").write(bytes(final_patch))
-open(os.path.join(out_dir, "files.txt"), "w", encoding="utf-8").write(
-    "".join(f"{p}\n" for p in unique_files)
-)
-open(os.path.join(out_dir, "files.nul"), "wb").write(
-    b"".join(p.encode("utf-8", errors="surrogateescape") + b"\0" for p in unique_files)
-)
-open(os.path.join(out_dir, "uncovered.txt"), "w", encoding="utf-8").write(
-    "".join(f"{p}\n" for p in unique_uncovered)
-)
-open(os.path.join(out_dir, "redacted.txt"), "w", encoding="utf-8").write(
-    "".join(f"{p}\n" for p in sorted(secret_meta.keys()))
-)
-open(os.path.join(out_dir, "binary.json"), "w", encoding="utf-8").write(
-    json.dumps(binary_list, ensure_ascii=False, indent=2) + "\n"
-)
-open(os.path.join(out_dir, "deleted.json"), "w", encoding="utf-8").write(
-    json.dumps(sorted(deleted_paths), ensure_ascii=False) + "\n"
-)
-open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8").write(json.dumps({
-    "scope_label": scope_label,
-    "range": range_label,
-    "candidate_sha": candidate_sha,
-    "file_count": len(unique_files),
-    "diff_bytes": len(final_patch),
-    "raw_diff_bytes": sum(len(c) for _, c in patch_chunks),
-    "redacted_files": sorted(secret_meta.keys()),
-    "binary_files": binary_list,
-    "baseline": baseline_meta,
-}, ensure_ascii=False) + "\n")
-open(os.path.join(out_dir, "digest.txt"), "w", encoding="utf-8").write(candidate_sha + "\n")
+(out / "diff.patch").write_bytes(patch)
+(out / "files.nul").write_bytes(b"".join(p.encode() + b"\0" for p in files))
+for filename, names in (("files", files), ("uncovered", set(uncovered)), ("redacted", protected)):
+    (out / (filename + ".txt")).write_text("".join(p + "\n" for p in sorted(names)), encoding="utf-8")
+(out / "binary.json").write_bytes(encode(binaries))
+(out / "manifest.json").write_bytes(encode(fingerprint))
+(out / "meta.json").write_bytes(encode({
+    "scope_label": scope_label, "range": range_label, "candidate_sha": candidate_sha,
+    "file_count": len(files), "diff_bytes": len(patch), "redacted_files": sorted(protected),
+    "binary_files": binaries, "baseline": baseline, "reviewable": len(changed - omitted),
+}))
 PY
 }
 
 SNAP1="$TMP_DIR/snap1"
-capture_snapshot "$SNAP1" 0
-snap_rc=$?
-[ "$snap_rc" -eq 0 ] || exit "$snap_rc"
+capture_snapshot "$SNAP1" 0 || protocol "候选导出失败"
 
+REVIEWABLE="$(jq -er '.reviewable' "$SNAP1/meta.json")" || protocol "无法判断审查覆盖范围"
 SCOPE_LABEL="$(jq -r '.scope_label' "$SNAP1/meta.json")"
 RANGE="$(jq -r '.range' "$SNAP1/meta.json")"
 candidate_sha="$(jq -r '.candidate_sha' "$SNAP1/meta.json")"
 FILE_COUNT="$(jq -r '.file_count' "$SNAP1/meta.json")"
 DIFF_BYTES="$(jq -r '.diff_bytes' "$SNAP1/meta.json")"
-RAW_DIFF_BYTES="$(jq -r '.raw_diff_bytes' "$SNAP1/meta.json")"
 FILES_NUL="$SNAP1/files.nul"
 FILES_NL="$SNAP1/files.txt"
 DIFF_FILE="$SNAP1/diff.patch"
 UNCOVERED_NL="$SNAP1/uncovered.txt"
 REDACTED_NL="$SNAP1/redacted.txt"
 BINARY_JSON_FILE="$SNAP1/binary.json"
-DELETED_JSON_FILE="$SNAP1/deleted.json"
 REDACTED_JSON="$(jq -c '.redacted_files' "$SNAP1/meta.json")"
 BINARY_JSON="$(jq -c '.binary_files' "$SNAP1/meta.json")"
+
+# 跨模式按逻辑任务持锁，各范围独立存档。无 Task 时按当前工作树串行。
+GIT_DIR_ABS="$(git -C "$REPO" rev-parse --absolute-git-dir 2>/dev/null)" || protocol "取不到 git dir"
+STATE_DIR="$GIT_DIR_ABS/agent-kit"
+mkdir -p "$STATE_DIR" "$PROJECT_ID/agent-kit" || protocol "建不了状态目录"
+state_json="$STATE_DIR/review-state.json"
+state_lock="$STATE_DIR/review-state.lock"
+digest_tuple() {
+  python3 -I -c 'import hashlib, json, sys
+print(hashlib.sha256(json.dumps(sys.argv[1:], ensure_ascii=False).encode()).hexdigest())' "$@"
+}
+task_key="$(digest_tuple "$PROJECT_ID" "${TASK_ID:-$REPO}")" || protocol "生成任务 ID 失败"
+exec 8>"$PROJECT_ID/agent-kit/review-$task_key.lock" || protocol "打不开任务锁"
+flock -n 8 || protocol "同一任务已有在途审查"
+key="v3-$(digest_tuple "$PROJECT_ID" "$REPO" "$TASK_ID" "$MODE" "$BASE" "$COMMIT")" || protocol "生成范围 ID 失败"
+legacy_key="$(printf '%s|%s|%s%s' "$MODE" "$RANGE" "$BASE" "${TASK_ID:+|$TASK_ID}" | tr -cs '[:alnum:]|-' '-')" || protocol "解析旧范围 ID 失败"
 
 # 未覆盖工作区改动在空集提前返回前就明确报告
 if [ -s "$UNCOVERED_NL" ]; then
@@ -559,11 +402,62 @@ if [ -s "$UNCOVERED_NL" ]; then
   sed 's/^/  /' "$UNCOVERED_NL" >&2
 fi
 
-if [ "$FILE_COUNT" -eq 0 ] && [ "$RAW_DIFF_BYTES" -eq 0 ]; then
+verify_snapshot() {
+  cmp -s "$DIFF_FILE" "$RUN_DIR/diff.patch" &&
+  cmp -s "$FILES_NL" "$RUN_DIR/files.txt" &&
+  cmp -s "$BINARY_JSON_FILE" "$RUN_DIR/binary-files.json" &&
+  cmp -s "$REDACTED_NL" "$RUN_DIR/redacted-files.txt" &&
+  cmp -s "$SNAP1/manifest.json" "$RUN_DIR/manifest.json" &&
+  diff -qr --no-dereference -- "$SNAP1/candidate" "$CANDIDATE" >/dev/null
+}
+
+# 候选之外再绑定审查脚本、协议与显式复现入口，交付核对时只读这些文件。
+verifier_digest() {
+  python3 -I - "$0" "$SCHEMA" "$RULE_CODEX" "$REPRO_CHECK" <<'CHECKER'
+import hashlib, json, sys
+from pathlib import Path
+version = [(str(Path(p).resolve()), hashlib.sha256(Path(p).read_bytes()).hexdigest()) for p in sys.argv[1:] if p]
+print(hashlib.sha256(json.dumps(version).encode()).hexdigest())
+CHECKER
+}
+verifier_sha="$(verifier_digest)" || protocol "读取审查定义失败"
+if [ "$VERIFY" -eq 1 ]; then
+  [ -s "$state_json" ] || protocol "没有可核对的审查记录"
+  record="$(jq -ce --arg k "$key" --arg sha "$candidate_sha" --arg check "$verifier_sha" '
+      .[$k] | select(.schema_version == 3 and .digest_algorithm == "sha256-review-v3" and
+      .active == null and .state == "done" and .sealed == true and .verdict == "pass" and
+      .blockers == 0 and .needs_check == [] and .candidate_sha == $sha) |
+      . as $s | .rounds[.round|tostring] |
+      select(.digest_algorithm == $s.digest_algorithm and .cycle == $s.cycle and .sealed == true and
+      .verdict == "pass" and .blockers == 0 and .needs_check == [] and .candidate_sha == $sha and
+      .verifier_sha == $check and .log_dir == $s.log_dir)' "$state_json")" ||
+    protocol "未找到同一任务、候选和检查版本的已封存通过结论"
+  RUN_DIR="$(jq -er '.log_dir' <<<"$record")" || protocol "缺少审查日志路径"
+  CANDIDATE="$RUN_DIR/candidate"
+  [[ "$RUN_DIR" == "$STATE"/review-* ]] && verify_snapshot &&
+    capture_snapshot "$TMP_DIR/verify" 1 &&
+    [ "$(cat "$TMP_DIR/verify/digest.txt")" = "$candidate_sha" ] &&
+    [ "$(verifier_digest)" = "$verifier_sha" ] || protocol "审查证据不可读，候选或检查定义已变化"
+  jq -e --slurpfile checks "$RUN_DIR/reproductions.json" --slurpfile result "$RUN_DIR/result.json" '
+    [.reproductions] == $checks and [{verdict, round, scope, blockers, nits, findings, previous, needs_check}] == $result
+    ' <<<"$record" >/dev/null || protocol "复现证据或结论缺失、已变化"
+  if [ "$JSON_ONLY" -eq 1 ]; then
+    jq -e '{verdict, round, scope, blockers, nits, findings, previous, needs_check}' <<<"$record" || exit 2
+  else
+    printf 'codex-review: 已核对封存结论，候选 %s。\n' "$candidate_sha"
+  fi
+  exit 0
+fi
+
+if [ "$FILE_COUNT" -eq 0 ]; then
   if [ "$ALLOW_EMPTY" -eq 1 ]; then
+    if [ -e "$state_json" ] && ! jq -e --arg k "$key" --arg old "$legacy_key" \
+        '([.[$k], .[$old]] | all(. == null or (.sealed == true and .active == null)))' "$state_json" >/dev/null; then
+      protocol "该范围仍有未决审查，空改动不能证明其已关闭"
+    fi
     if [ "$JSON_ONLY" -eq 1 ]; then
       jq -nc --arg s "$SCOPE_LABEL" \
-        '{verdict:"pass",round:0,scope:$s,blockers:0,nits:0,findings:[],previous:[]}'
+        '{verdict:"pass",round:0,scope:$s,blockers:0,nits:0,findings:[],previous:[],needs_check:[]}'
     else
       printf 'codex-review: 没有可审的改动（%s）；任务事先允许无改动，按通过处理。\n' "$SCOPE_LABEL"
     fi
@@ -586,7 +480,8 @@ printf '' | grep -E "$PATTERN" >/dev/null 2>&1
 rg_rc=$?
 [ "$rg_rc" -le 1 ] || die "AK_REVIEW_CRITICAL_PATTERN 不是合法的扩展正则（grep exit $rg_rc），拒绝在无升档保护下继续"
 
-HR_RAW="$TMP_DIR/high-risk.raw"; : >"$HR_RAW"
+HR_RAW="$TMP_DIR/high-risk.raw"
+cat "$REDACTED_NL" >"$HR_RAW" || protocol "读取脱敏路径失败"
 while IFS= read -r -d '' p; do
   [ -n "$p" ] || continue
   printf '%s' "$p" | grep -Eiq -- "$PATTERN"
@@ -595,7 +490,7 @@ while IFS= read -r -d '' p; do
     printf 'codex-review: 敏感路径正则执行出错（grep exit %s）\n' "$grc" >&2
     exit 2
   fi
-  if [ "$grc" -eq 0 ] || ak_is_secret_path "$p"; then
+  if [ "$grc" -eq 0 ]; then
     printf '%s\n' "$p" >>"$HR_RAW"
   fi
 done <"$FILES_NUL"
@@ -616,8 +511,12 @@ EFFECTIVE_EFFORT="$REQUESTED_EFFORT"
 ESCALATED=0
 ESCALATION_REASON=""
 if [ "$CRITICAL" -eq 1 ]; then
-  EFFECTIVE_EFFORT="$CRITICAL_EFFORT"
-  ESCALATION_REASON="用户 --critical（手动指定深审档）"
+  if [ "$(effort_rank "$REQUESTED_EFFORT")" -gt "$(effort_rank "$CRITICAL_EFFORT")" ]; then
+    ESCALATION_REASON="用户 --critical，保留更高的请求档位"
+  else
+    EFFECTIVE_EFFORT="$CRITICAL_EFFORT"
+    ESCALATION_REASON="用户 --critical（手动指定深审档）"
+  fi
 elif [ -n "$HIGH_RISK_FILES" ]; then
   if [ "$NO_ESCALATE" -eq 1 ]; then
     ESCALATION_REASON="本人显式关闭自动升档（本应因敏感路径升档）"
@@ -642,19 +541,6 @@ if [ "$(cat "$SNAP_PRE/digest.txt")" != "$candidate_sha" ]; then
   exit 2
 fi
 
-# ---- 状态与轮次（v2：单在途锁、按周期归档、尝试与有效轮次分账） -------------
-GIT_DIR_ABS="$(git -C "$REPO" rev-parse --absolute-git-dir 2>/dev/null)" || protocol "取不到 git dir"
-STATE_DIR="$GIT_DIR_ABS/agent-kit"
-mkdir -p "$STATE_DIR" || protocol "建不了状态目录：$STATE_DIR"
-chmod 700 "$STATE_DIR" 2>/dev/null || true
-state_json="$STATE_DIR/review-state.json"
-state_lock="$STATE_DIR/review-state.lock"
-if [ -n "$TASK_ID" ]; then
-  key="$(printf '%s|%s|%s|%s' "$MODE" "$RANGE" "$BASE" "$TASK_ID" | tr -cs '[:alnum:]|-' '-')"
-else
-  key="$(printf '%s|%s|%s' "$MODE" "$RANGE" "$BASE" | tr -cs '[:alnum:]|-' '-')"
-fi
-
 mkdir -p "$STATE" || protocol "建不了日志目录：$STATE"
 chmod 700 "$STATE" 2>/dev/null || true
 STAGE="$(mktemp -d "$STATE/.review-reserve.XXXXXX")" || protocol "建不了预留目录"
@@ -664,7 +550,7 @@ HOST="$(hostname 2>/dev/null || printf host)"
 # 锁内完成：互斥检查、旧周期归档、有效轮次计数与活跃占位（不覆盖上次有效发现！）
 (
   flock 9 || { printf 'codex-review: 拿不到状态锁：%s\n' "$state_lock" >&2; exit 1; }
-  if [ ! -s "$state_json" ]; then
+  if [ ! -e "$state_json" ]; then
     tmp="$(mktemp "$STATE_DIR/.state.XXXXXX")" || exit 1
     printf '{}\n' >"$tmp" || { rm -f "$tmp"; exit 1; }
     chmod 600 "$tmp" 2>/dev/null || true
@@ -673,13 +559,13 @@ HOST="$(hostname 2>/dev/null || printf host)"
   jq -e 'type == "object"' "$state_json" >/dev/null 2>&1 || {
     printf 'codex-review: 状态文件不是合法 JSON：%s\n' "$state_json" >&2; exit 2; }
 
-  # 在 Python 中原子完成状态迁移（兼容 v1）+ 单在途锁校验 + 周期归档 + 预留
-  python3 - "$state_json" "$key" "$STATE_DIR" "$STAGE" \
+  # 在 Python 中只读核对旧状态，原子完成在途校验 + 周期归档 + 预留
+  python3 -I - "$state_json" "$key" "$STATE_DIR" "$STAGE" \
     "$run_id" "$ROUND" "$RESET" "$MAX_ROUNDS" "$HOST" "$$" \
     "$PROJECT_ID" "$REPO" "$INVOKE_DIR" "$TASK_ID" \
     "$SCOPE_LABEL" "$RANGE" "$candidate_sha" "$MODEL" \
     "$REQUESTED_EFFORT" "$EFFECTIVE_EFFORT" "$ESCALATED" "$ESCALATION_REASON" \
-    "$HIGH_RISK_JSON" "$REDACTED_JSON" "$BINARY_JSON" <<'PY'
+    "$HIGH_RISK_JSON" "$REDACTED_JSON" "$BINARY_JSON" "$legacy_key" "$verifier_sha" <<'PY'
 import datetime, json, os, signal, sys, tempfile
 
 (state_path, key, state_dir, stage_dir,
@@ -687,7 +573,7 @@ import datetime, json, os, signal, sys, tempfile
  project_id, worktree_root, invoke_dir, task_id,
  scope_label, range_label, cand_sha, model,
  req_effort, eff_effort, escalated_s, esc_reason,
- hr_json, red_json, bin_json) = sys.argv[1:26]
+ hr_json, red_json, bin_json, legacy_key, verifier_sha) = sys.argv[1:]
 
 forced_round = int(forced_round_s) if forced_round_s else 0
 reset = (reset_s == "1")
@@ -720,63 +606,28 @@ def pid_status(p, owner_host):
     return "alive"
 
 data = json.load(open(state_path, "r", encoding="utf-8"))
-entry = data.get(key)
-if not isinstance(entry, dict):
-    entry = {}
+entry = data.get(key, {})
+algorithm = "sha256-review-v3"
+if entry and (entry.get("schema_version") != 3 or entry.get("digest_algorithm") != algorithm):
+    sys.exit("codex-review: 范围记录的摘要版本冲突，请先独立复核")
 
-# 兼容升级 v1 状态（旧格式没有 schema_version=2）
-if entry and entry.get("schema_version") != 2:
-    old_rounds = entry.get("rounds") if isinstance(entry.get("rounds"), dict) else {}
-    valid_rounds = {}
-    attempts = []
-    active = None
-    for rk, rv in sorted(old_rounds.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0):
-        if not isinstance(rv, dict):
-            continue
-        st = rv.get("state", "")
-        if st == "done":
-            valid_rounds[str(rk)] = rv
-        elif st == "running":
-            active = {
-                "run_id": rv.get("run_id", ""),
-                "cycle": rv.get("cycle", entry.get("cycle", 1)),
-                "round": rv.get("round", int(rk) if str(rk).isdigit() else 1),
-                "pid": rv.get("owner_pid"),
-                "host": rv.get("host", ""),
-                "candidate_sha": rv.get("candidate_sha", ""),
-                "started_at": rv.get("started_at", ""),
-            }
-        else:
-            attempts.append(rv)
-    max_v = max((int(k) for k in valid_rounds if k.isdigit()), default=0)
-    top_v = valid_rounds.get(str(max_v), {}) if max_v > 0 else {}
-    entry = {
-        "schema_version": 2,
-        "project": project_id,
-        "worktree": worktree_root,
-        "invoke_dir": invoke_dir,
-        "task_id": task_id,
-        "scope_key": key,
-        "cycle": entry.get("cycle", 1 if (valid_rounds or active) else 0),
-        "round": max_v,
-        "state": "done" if max_v > 0 else "idle",
-        "sealed": bool(top_v.get("sealed", False)),
-        "verdict": top_v.get("verdict"),
-        "blockers": top_v.get("blockers", 0),
-        "nits": top_v.get("nits", 0),
-        "findings": top_v.get("findings", []),
-        "previous": top_v.get("previous", []),
-        "candidate_sha": top_v.get("candidate_sha", ""),
-        "log_dir": top_v.get("log_dir", ""),
-        "active": active,
-        "rounds": valid_rounds,
-        "attempts": attempts,
-        "archive": [],
-    }
+# 旧键可能碰撞，旧摘要无法与新摘要比较。保留原条目，禁止凭格式变化自动关单。
+legacy = data.get(legacy_key)
+if legacy and not entry:
+    records = list(legacy.get("rounds", {}).values())
+    if legacy.get("active") or any(r.get("state") == "running" for r in records):
+        sys.exit("codex-review: 旧版审查仍在途，请先核对原进程")
+    cycles = {r.get("cycle", legacy.get("cycle")) for r in records}
+    if not reset and (len(cycles) > 1 or not legacy.get("sealed") or legacy.get("verdict") != "pass"
+                      or legacy.get("blockers") or any(r.get("cycle") != legacy.get("cycle") for r in records)):
+        sys.exit("codex-review: 旧版记录有未决项或周期冲突，请独立复核后用 --reset 开新周期")
+if entry.get("needs_check") and not reset:
+    sys.exit("codex-review: 尚有待核项目，请先独立核实再 --reset")
 
 if not entry:
     entry = {
-        "schema_version": 2,
+        "schema_version": 3,
+        "digest_algorithm": algorithm,
         "project": project_id,
         "worktree": worktree_root,
         "invoke_dir": invoke_dir,
@@ -833,6 +684,7 @@ def archive_current_cycle(reason):
             "verdict": entry.get("verdict"),
             "blockers": entry.get("blockers", 0),
             "nits": entry.get("nits", 0),
+            "needs_check": entry.get("needs_check", []),
             "candidate_sha": entry.get("candidate_sha", ""),
             "archived_reason": reason,
             "archived_at": now_iso,
@@ -846,6 +698,7 @@ def archive_current_cycle(reason):
     entry["verdict"] = None
     entry["blockers"] = 0
     entry["nits"] = 0
+    entry["needs_check"] = []
     entry["findings"] = []
     entry["previous"] = []
     entry["candidate_sha"] = ""
@@ -898,8 +751,13 @@ else:
             prev_findings = prev_r.get("findings", [])
             prev_candidate_sha = prev_r.get("candidate_sha", "")
 
+prior = entry["rounds"].get(str(next_round - 1), {})
+if next_round > 1 and (prior.get("cycle") != entry["cycle"] or prior.get("digest_algorithm") != algorithm):
+    sys.exit("codex-review: 上轮证据周期或算法版本不符，禁止自动关闭")
 cycle = int(entry["cycle"])
 active_rec = {
+    "verifier_sha": verifier_sha,
+    "digest_algorithm": algorithm,
     "run_id": run_id,
     "cycle": cycle,
     "round": next_round,
@@ -948,6 +806,7 @@ open(os.path.join(stage_dir, "reserve.json"), "w", encoding="utf-8").write(json.
     "run_id": run_id,
     "previous": prev_findings,
     "prev_candidate_sha": prev_candidate_sha,
+    "reproductions": prior.get("reproductions", {}),
 }, ensure_ascii=False))
 PY
 ) 9>"$state_lock"
@@ -966,7 +825,7 @@ if [ "$reserve_rc" -eq 5 ]; then
         {verdict:"block", round:$b[0].round, scope:$scope,
          blockers:([$f[] | select(.severity == "BLOCKER")] | length),
          nits:([$f[] | select(.severity == "NIT")] | length),
-         findings:$f, previous:[]}
+         findings:$f, previous:[], needs_check:[]}
       '
     fi
   fi
@@ -990,77 +849,12 @@ PREV_CANDIDATE_SHA="$(jq -r '.prev_candidate_sha // empty' "$STAGE/reserve.json"
 run_id="$RESERVED_RUN_ID"
 
 RUN_DIR="$(mktemp -d "$STATE/review-${run_id}-XXXXXX")" || protocol "建不了本次日志目录"
-chmod 700 "$RUN_DIR" 2>/dev/null || true
-cp -- "$DIFF_FILE" "$RUN_DIR/diff.patch"
-cp -- "$FILES_NL" "$RUN_DIR/files.txt"
-cp -- "$BINARY_JSON_FILE" "$RUN_DIR/binary-files.json"
-cp -- "$REDACTED_NL" "$RUN_DIR/redacted-files.txt"
-chmod 600 "$RUN_DIR/diff.patch" "$RUN_DIR/files.txt" "$RUN_DIR/binary-files.json" "$RUN_DIR/redacted-files.txt" 2>/dev/null || true
-BRIEF_FILE="$RUN_DIR/brief.md"
-OUT_JSON="$RUN_DIR/model-result.json"
-OUT_LOG="$RUN_DIR/log.jsonl"
-OUT_ERR="$RUN_DIR/log.err"
-RESULT_JSON="$RUN_DIR/result.json"
-
-# ---- 复审：上一轮 finding 的引用文本 --------------------------------------
-PREV_COUNT="$(jq 'length' <<<"$PREV_FINDINGS")"
-if [ "$PREV_COUNT" -gt 0 ]; then
-  PREV_TEXT="$(jq -r 'to_entries[] | "P\(.key + 1) [\(.value.severity // "?")] \(.value.where // "?") — \(.value.title // "?")" + (if (.value.trigger // "") != "" then "\n    触发：\(.value.trigger)" else "" end)' <<<"$PREV_FINDINGS")"
-else
-  PREV_TEXT="（无）"
-fi
-
-if [ "$ROUND" -eq 1 ]; then
-  ROUND_NOTE="这是第 $CYCLE 周期首轮独立审查。上一轮没有 finding；previous 必须输出空数组 []。"
-else
-  ROUND_NOTE="这是第 $CYCLE 周期第 $ROUND 轮复审。下面这些是第 $((ROUND - 1)) 轮留下的 finding，必须在 previous 里按 ref（P1..P$PREV_COUNT）逐项给出 fixed / false_positive / still_present / needs_check 和可核验证据；不能留空证据，也不能在候选未改动时把旧阻断硬标为 fixed（若确属误报请用 false_positive 并提供可复核反证）：
-$PREV_TEXT"
-fi
-
-EXTRA_NOTES=""
-if [ -s "$REDACTED_NL" ]; then
-  EXTRA_NOTES="${EXTRA_NOTES}
-注意：以下凭据/密钥类文件正文已脱敏，未写入补丁，请勿假设其内容安全，必要时列为待人工核查：
-$(sed 's/^/  - /' "$REDACTED_NL")"
-fi
-if [ "$(jq 'length' "$BINARY_JSON_FILE")" -gt 0 ]; then
-  EXTRA_NOTES="${EXTRA_NOTES}
-注意：本次范围含二进制文件（摘要清单见 $RUN_DIR/binary-files.json），请结合路径与上下文提示需专门核查：
-$(jq -r '.[] | "  - \(.path) (\(.bytes) bytes, sha256=\(.sha256[0:12]))"' "$BINARY_JSON_FILE")"
-fi
-
-BRIEF="你在做合并前的代码审查（第 $CYCLE 周期，第 $ROUND/$MAX_ROUNDS 轮）。只读：不要修改、创建或删除任何文件，不要提交、推送、合并。
-
-审查范围：$SCOPE_LABEL
-仓库根目录：$REPO
-调用目录：$INVOKE_DIR
-本次候选的冻结 diff 已保存到：$RUN_DIR/diff.patch（含未跟踪文件、删除与重命名的两端口径；凭据类正文已脱敏）
-改动文件清单：$RUN_DIR/files.txt
-你可以读仓库里的非凭据文件来核实上下文，但不要越界改文件。
-$EXTRA_NOTES
-
-$ROUND_NOTE
-
-审查标准（唯一来源：rules/CODEX.md 的 review-policy 块）：
-$REVIEW_POLICY
-
-输出要求：
-- 严格按给定的 JSON schema 输出；round 写 $ROUND，scope 写“$SCOPE_LABEL”（程序会再赋值，但不要留空）。
-- 所有必填字段（含 previous）必须存在；不允许空白证据。
-- blockers 必须等于 findings 中 severity=BLOCKER 的条数，nits 同理；verdict 与 BLOCKER 条数一致。
-- findings 只放本轮的新 finding；上一轮 finding 的处理情况放 previous。
-- previous 的 ref 用 P1..P$PREV_COUNT，没有上一轮 finding 时 previous 为 []。
-- 没有可信 BLOCKER 就返回 pass；零条 findings 是正常结果。"
-
-printf '%s\n' "$BRIEF" >"$BRIEF_FILE"
-chmod 600 "$BRIEF_FILE" 2>/dev/null || true
-
 # 调用失败/漂移/协议异常：仅记入 attempts 并释放 active，绝不抹掉上次有效发现与有效轮次！
 mark_attempt_failed() { # <reason>
   local reason="$1"
   (
     flock 9 || exit 1
-    python3 - "$state_json" "$key" "$STATE_DIR" "$run_id" "$reason" "$RUN_DIR" <<'PY'
+    python3 -I - "$state_json" "$key" "$STATE_DIR" "$run_id" "$reason" "$RUN_DIR" <<'PY'
 import datetime, json, os, sys, tempfile
 
 state_path, key, state_dir, run_id, reason, run_dir = sys.argv[1:7]
@@ -1094,38 +888,118 @@ PY
   ) 9>"$state_lock" || true
 }
 
+abort_review() {
+  mark_attempt_failed "$1"
+  protocol "$1"
+}
+
+CANDIDATE="$RUN_DIR/candidate"
+cp -- "$DIFF_FILE" "$RUN_DIR/diff.patch" &&
+cp -- "$FILES_NL" "$RUN_DIR/files.txt" &&
+cp -- "$BINARY_JSON_FILE" "$RUN_DIR/binary-files.json" &&
+cp -- "$REDACTED_NL" "$RUN_DIR/redacted-files.txt" &&
+cp -- "$SNAP1/manifest.json" "$RUN_DIR/manifest.json" &&
+cp -R -- "$SNAP1/candidate" "$CANDIDATE" &&
+chmod 400 "$RUN_DIR"/{diff.patch,files.txt,binary-files.json,redacted-files.txt,manifest.json} &&
+chmod -R u-w "$CANDIDATE" || abort_review "冻结证据复制失败"
+
+verify_snapshot || abort_review "冻结证据校验失败"
+BRIEF_FILE="$RUN_DIR/brief.md"
+OUT_JSON="$RUN_DIR/model-result.json"
+RESULT_JSON="$RUN_DIR/result.json"
+
+# ---- 复审：上一轮 finding 的引用文本 --------------------------------------
+PREV_COUNT="$(jq 'length' <<<"$PREV_FINDINGS")"
+if [ "$PREV_COUNT" -gt 0 ]; then
+  PREV_TEXT="$(jq -r 'to_entries[] | "P\(.key + 1) [\(.value.severity // "?")] \(.value.where // "?") — \(.value.title // "?")" + (if (.value.trigger // "") != "" then "\n    触发：\(.value.trigger)" else "" end)' <<<"$PREV_FINDINGS")"
+else
+  PREV_TEXT="（无）"
+fi
+
+if [ "$ROUND" -eq 1 ]; then
+  ROUND_NOTE="这是第 $CYCLE 周期首轮独立审查。上一轮没有 finding；previous 必须输出空数组 []。"
+else
+  ROUND_NOTE="这是第 $CYCLE 周期第 $ROUND 轮复审。下面这些是第 $((ROUND - 1)) 轮留下的 finding，必须在 previous 里按 ref（P1..P$PREV_COUNT）逐项给出 fixed / false_positive / still_present / needs_check 和可核验证据；不能留空证据，也不能在候选未改动时把旧阻断硬标为 fixed（若确属误报请用 false_positive 并提供可复核反证）：
+$PREV_TEXT"
+fi
+
+EXTRA_NOTES=""
+if [ -s "$REDACTED_NL" ]; then
+  EXTRA_NOTES="${EXTRA_NOTES}
+注意：以下凭据/密钥类文件正文已脱敏，未写入补丁，请勿假设其内容安全，必要时列为待人工核查：
+$(sed 's/^/  - /' "$REDACTED_NL")"
+fi
+if [ "$(jq 'length' "$BINARY_JSON_FILE")" -gt 0 ]; then
+  EXTRA_NOTES="${EXTRA_NOTES}
+注意：本次范围含二进制文件（摘要清单见 $RUN_DIR/binary-files.json），请结合路径与上下文提示需专门核查：
+$(jq -r '.[] | "  - \(.path) (\(.bytes) bytes, sha256=\(.sha256[0:12]))"' "$BINARY_JSON_FILE")"
+fi
+
+BRIEF="你在做合并前的代码审查（第 $CYCLE 周期，第 $ROUND/$MAX_ROUNDS 轮）。只读：不要修改、创建或删除任何文件，不要提交、推送、合并。
+
+审查范围：$SCOPE_LABEL
+变更文件只读快照：$CANDIDATE
+本次候选的冻结 diff 已保存到：$RUN_DIR/diff.patch（含未跟踪文件、删除与重命名的两端口径；凭据类正文已脱敏）
+改动文件清单：$RUN_DIR/files.txt
+本轮定位和证据只读取该快照与补丁，不要读取工作区、凭据或修改文件。缺少必要信息时列入 needs_check。
+$EXTRA_NOTES
+
+$ROUND_NOTE
+
+审查标准（唯一来源：rules/CODEX.md 的 review-policy 块）：
+$REVIEW_POLICY
+
+输出要求：
+- 严格按给定的 JSON schema 输出；round 写 $ROUND，scope 写“$SCOPE_LABEL”（程序会再赋值，但不要留空）。
+- 所有必填字段（含 previous）必须存在；不允许空白证据。
+- blockers 必须等于 findings 中 severity=BLOCKER 的条数，nits 同理；verdict 与 BLOCKER 条数一致。
+- findings 只放本轮的新 finding；上一轮 finding 的处理情况放 previous。
+- previous 的 ref 用 P1..P$PREV_COUNT，没有上一轮 finding 时 previous 为 []。
+- needs_check 列出授权、数据完整性、可复现性等重大待核问题，通常为 []。没有 BLOCKER 但需要独立复核时 verdict 写 needs_check，否则无阻断为 pass。"
+
+printf '%s\n' "$BRIEF" >"$BRIEF_FILE" || abort_review "保存简报失败"
+chmod 600 "$BRIEF_FILE" 2>/dev/null || true
+
 # ---- 调用模型 --------------------------------------------------------------
-printf 'codex-review: 第 %s 周期第 %s/%s 轮，%s，%s 个文件 / %s 字节 diff，模型 %s %s%s\n' \
-  "$CYCLE" "$ROUND" "$MAX_ROUNDS" "$SCOPE_LABEL" "$FILE_COUNT" "$DIFF_BYTES" "$MODEL" "$EFFECTIVE_EFFORT" \
-  "${ESCALATION_REASON:+（$ESCALATION_REASON）}" >&2
+if [ "$REVIEWABLE" -eq 0 ]; then
+  # 全部内容不可见时不调用模型，直接保留待核清单。
+  jq -n --arg s "$SCOPE_LABEL" --argjson r "$ROUND" --argjson red "$REDACTED_JSON" --argjson bin "$BINARY_JSON" '
+    {verdict:"needs_check", scope:$s, round:$r, blockers:0, nits:0, findings:[], previous:[],
+     needs_check:(($red | map("脱敏文件需独立核对 " + .)) + ($bin | map("二进制需独立核对 " + .path)))}
+    ' >"$OUT_JSON" || abort_review "生成待核清单失败"
+  rc=0
+else
+  command -v codex >/dev/null 2>&1 || abort_review "找不到 codex"
+  printf 'codex-review: 第 %s 周期第 %s/%s 轮，%s，%s 个文件 / %s 字节 diff，模型 %s %s%s\n' \
+    "$CYCLE" "$ROUND" "$MAX_ROUNDS" "$SCOPE_LABEL" "$FILE_COUNT" "$DIFF_BYTES" "$MODEL" "$EFFECTIVE_EFFORT" \
+    "${ESCALATION_REASON:+（$ESCALATION_REASON）}" >&2
 
-( cd "$REPO" && timeout --signal=TERM --kill-after=10 "$TIMEOUT" codex exec \
-    -C "$REPO" \
-    -m "$MODEL" \
-    -s read-only \
-    -c "model_reasoning_effort=$EFFECTIVE_EFFORT" \
-    --output-schema "$SCHEMA" \
-    -o "$OUT_JSON" \
-    --json \
-    "$(cat "$BRIEF_FILE")" </dev/null ) >"$OUT_LOG" 2>"$OUT_ERR"
-rc=$?
+  ( cd "$CANDIDATE" && timeout --signal=TERM --kill-after=10 "$TIMEOUT" codex exec \
+      -C "$CANDIDATE" --skip-git-repo-check \
+      -m "$MODEL" \
+      -s read-only \
+      -c "model_reasoning_effort=$EFFECTIVE_EFFORT" \
+      --output-schema "$SCHEMA" \
+      -o "$OUT_JSON" \
+      --json \
+      "$BRIEF" </dev/null ) >/dev/null 2>&1
+  rc=$?
 
+fi
 if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
   mark_attempt_failed "timeout ${TIMEOUT}s"
-  printf 'codex-review: 超时 %ss。日志 %s\n' "$TIMEOUT" "$OUT_LOG" >&2
+  printf 'codex-review: 超时 %ss。日志 %s\n' "$TIMEOUT" "$RUN_DIR" >&2
   exit 3
 fi
 if [ "$rc" -ne 0 ]; then
   mark_attempt_failed "codex exit $rc"
-  printf 'codex-review: codex 调用失败（exit %s）。stderr：\n' "$rc" >&2
-  tail -c 3000 "$OUT_ERR" >&2
-  printf '\n日志：%s\n' "$OUT_LOG" >&2
+  printf 'codex-review: codex 调用失败（exit %s）。\n' "$rc" >&2
+  printf '\n日志：%s\n' "$RUN_DIR" >&2
   exit 2
 fi
 if [ ! -s "$OUT_JSON" ]; then
   mark_attempt_failed "empty output"
-  printf 'codex-review: 没拿到结构化结果。stderr：\n' >&2
-  tail -c 3000 "$OUT_ERR" >&2
+  printf 'codex-review: 没拿到结构化结果。\n' >&2
   exit 2
 fi
 
@@ -1143,10 +1017,14 @@ if [ "$(cat "$SNAP_POST/digest.txt")" != "$candidate_sha" ]; then
 fi
 
 # ---- 协议与 Schema 校验（直接使用同一份 schemas/review.json） --------------
+# 旧客户端尚无 needs_check，其他字段仍严格按 schema 校验。
+jq -s -e 'if length == 1 then .[0] else error("模型需要返回一个对象") end |
+   if has("needs_check") then . else . + {needs_check:[]} end' "$OUT_JSON" >"$RUN_DIR/normalized.json" ||
+   abort_review "模型 JSON 非法"
+OUT_JSON="$RUN_DIR/normalized.json"
 if ! schema_err="$(ak_validate_json_schema "$SCHEMA" "$OUT_JSON" 2>&1)"; then
   mark_attempt_failed "schema invalid"
   printf 'codex-review: 模型输出不符合 %s：\n%s\n' "$SCHEMA" "$schema_err" >&2
-  head -c 2000 "$OUT_JSON" >&2
   printf '\n' >&2
   exit 2
 fi
@@ -1154,14 +1032,17 @@ fi
 # 语义与非空白约束：计数一致、禁止空白证据/空白标题/空白位置、禁止重复/未知 ref
 SYNTH_FILE="$RUN_DIR/synthetic-prior.json"
 EVAL_ERR="$RUN_DIR/eval.err"
-python3 - "$OUT_JSON" "$PREV_FINDINGS" "$REPO" "$candidate_sha" "$PREV_CANDIDATE_SHA" \
-  "$DELETED_JSON_FILE" "$SYNTH_FILE" >"$EVAL_ERR" 2>&1 <<'PY'
+python3 -I - "$OUT_JSON" "$PREV_FINDINGS" "$CANDIDATE" "$candidate_sha" "$PREV_CANDIDATE_SHA" \
+  "$STAGE/reserve.json" "$SYNTH_FILE" "$REPRO_CHECK" >"$EVAL_ERR" 2>&1 <<'PY'
 import json, os, re, sys
 
-out_path, prev_json, repo, cand_sha, prev_sha, deleted_path, synth_path = sys.argv[1:8]
+out_path, prev_json, repo, cand_sha, prev_sha, reserve_path, synth_path, program = sys.argv[1:]
 doc = json.load(open(out_path, "r", encoding="utf-8"))
 prev = json.loads(prev_json)
-deleted_files = set(json.load(open(deleted_path, "r", encoding="utf-8")))
+if any(not issue.strip() for issue in doc["needs_check"]):
+    sys.exit("待核问题不得留空")
+if doc["verdict"] == "needs_check" and not doc["needs_check"]:
+    sys.exit("缺少待核事项")
 
 findings = doc["findings"]
 previous = doc["previous"]
@@ -1188,13 +1069,6 @@ for idx, p in enumerate(previous, 1):
         print(f"previous[{idx}]（{p['ref']}）的 evidence 为空白，不能作为有效核验证据")
         sys.exit(2)
 
-if len(prev) == 0:
-    if len(previous) != 0:
-        print("首轮/无上一轮 finding 时 previous 必须为空")
-        sys.exit(2)
-    open(synth_path, "w", encoding="utf-8").write("[]\n")
-    sys.exit(0)
-
 # 检查重复和未知 ref
 expected_refs = {f"P{i + 1}" for i in range(len(prev))}
 seen_refs = set()
@@ -1215,108 +1089,142 @@ if dup_refs or unknown_refs:
     print(f"previous 里有重复或未知的 ref：dup={dup_refs} unknown={unknown_refs}")
     sys.exit(2)
 
-# 核验 evidence 中引用的 file:line 是否真实存在且行号不越界
-FILE_LINE_RE = re.compile(r'(?<![A-Za-z0-9_./:-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[A-Za-z0-9_+-]+):(\d+)(?![0-9])')
+# 只在本轮导出的候选检查位置。索引和提交模式都不读工作区文件。
+import ast, hashlib, operator, subprocess
+from pathlib import Path
 
-def verify_evidence_locations(evidence):
-    matches = FILE_LINE_RE.findall(evidence)
-    if not matches:
-        return (True, 0, "")
-    repo_real = os.path.realpath(repo)
-    valid_refs = 0
-    for rel, ln_s in matches:
-        ln = int(ln_s)
-        if ln < 1:
-            return (False, valid_refs, f"行号非法：{rel}:{ln}")
-        full = os.path.realpath(os.path.join(repo_real, rel))
-        if not (full == repo_real or full.startswith(repo_real + os.sep)):
-            return (False, valid_refs, f"证据引用路径越界：{rel}")
-        if not os.path.isfile(full):
-            if rel in deleted_files:
-                valid_refs += 1
-                continue
-            return (False, valid_refs, f"证据引用的文件不存在：{rel}:{ln}")
-        try:
-            total_lines = len(open(full, "rb").read().splitlines())
-        except OSError:
-            return (False, valid_refs, f"证据引用的文件不可读：{rel}")
-        if total_lines == 0 or ln > total_lines:
-            return (False, valid_refs, f"证据引用的行号越界：{rel}:{ln}（共 {total_lines} 行）")
-        valid_refs += 1
-    return (True, valid_refs, "")
+root = Path(repo)
+manifest = json.loads((root.parent / "manifest.json").read_bytes())
+files = manifest["files"]
+reserve = json.loads(Path(reserve_path).read_bytes())
+checks = reserve["reproductions"]
+log = {}
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def location(text):
+    match = re.fullmatch(r"(.+):(\d+)", text.strip())
+    if not match or match[1] not in files:
+        return None
+    rel, line = match[1], int(match[2])
+    path = root / rel
+    if not path.is_file() or path.resolve() != path:
+        return None
+    data = path.read_bytes()
+    if digest(data) != files[rel]["sha256"]:
+        sys.exit("冻结候选内容已改变")
+    if 1 <= line <= len(data.splitlines()):
+        return rel, line
+    return None
+
+def anchored(evidence, rel):
+    # 允许含空格的路径，要求有一个可定位的原文件位置，拒绝越界或不存在的引用。
+    references = re.findall(r"(?<![\w./-])(" + re.escape(rel) + r"|[\w./+-]+):(\d+)(?!\d)", evidence)
+    return (any(path == rel for path, _ in references)
+            and all(location(f"{path}:{ln}") for path, ln in references))
+
+def literal_replay(prior, rel, line, rec, old):
+    # 无外部程序时只独立复算可完全解析的 Python 整数字面量除法。
+    # 不执行候选代码、不导入候选模块、不解释模型给出的命令。
+    if not rel.endswith(".py") or not prior["runnable"]:
+        return None
+    if not re.search(r"zero divisor|division by zero|zerodivisionerror|除零|除以零|除数为零", prior["title"], re.I):
+        return None
+    if prior["trigger"].strip() not in (f"run {rel}", f"python3 {rel}", f"python {rel}"):
+        return None
+    try:
+        nodes = ast.parse((root / rel).read_bytes()).body
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    if len(nodes) != 1 or nodes[0].lineno != line:
+        return None
+    node = nodes[0]
+    if isinstance(node, ast.Assign):
+        if not all(isinstance(t, ast.Name) for t in node.targets):
+            return None
+    elif not isinstance(node, ast.Expr):
+        return None
+    expr = node.value
+    if not isinstance(expr, ast.BinOp):
+        return None
+    op = {ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod}.get(type(expr.op))
+    if not op or not all(isinstance(n, ast.Constant) and type(n.value) is int for n in (expr.left, expr.right)):
+        return None
+    # 确保是同一条表达式的分母修复，不能换成另一段无关运算。
+    denominator = expr.right.value
+    expr.right = ast.Constant(0)
+    rec["expression"] = digest(ast.dump(node).encode())
+    if old is not None and old.get("expression") != rec["expression"]:
+        return None
+    try:
+        op(expr.left.value, denominator)
+    except ZeroDivisionError:
+        return 1
+    except ArithmeticError:
+        return None
+    return 0
+
+def replay(prior, old=None):
+    trigger = json.dumps(prior, ensure_ascii=False, sort_keys=True).encode()
+    issue = digest(trigger)
+    checker = "python-literal-arithmetic-v1"
+    if program:
+        checker = digest(Path(program).read_bytes())
+    rec = {"id": issue, "program": program, "checker": checker, "candidate_sha": cand_sha, "exit": None}
+    log[issue] = rec
+    loc = location(prior["where"])
+    if not loc or (old is not None and any(old.get(k) != rec[k] for k in ("id", "program", "checker"))):
+        return rec
+    rel, line = loc
+    rec["source_sha"] = files[rel]["sha256"]
+    if not program:
+        rec["exit"] = literal_replay(prior, rel, line, rec, old)
+        return rec
+    try:
+        # 程序仅由调用者显式指定。固定版本，最小环境，绝不采信检查输出中的命令。
+        result = subprocess.run([program], input=trigger, env={"PATH": "/usr/bin:/bin", "LC_ALL":"C.UTF-8"},
+                                cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return rec
+    if digest(Path(program).read_bytes()) != checker:
+        sys.exit("复现程序发生变化")
+    rec["exit"] = result.returncode
+    return rec
 
 synth = []
+for f in findings:
+    if f["severity"] == "BLOCKER":
+        replay(f)
 for i, prior in enumerate(prev):
     ref = f"P{i + 1}"
-    sev = prior.get("severity") or "BLOCKER"
-    r = by_ref.get(ref)
-    if r is None:
-        synth.append({
-            "severity": sev,
-            "title": f"上轮 finding 未逐项复核（{ref}）：{prior.get('title', '?')}",
-            "where": prior.get("where", "?"),
-            "trigger": f"复审没有给出 {ref} 的状态与证据",
-            "impact": prior.get("impact", ""),
-            "fix": prior.get("fix", ""),
-            "runnable": False,
-        })
+    item = by_ref.get(ref)
+    status = item["status"] if item else "missing"
+    evidence = item["evidence"].strip() if item else ""
+    if status not in ("fixed", "false_positive"):
+        reason = "未关闭"
+    elif prior["severity"] != "BLOCKER":
         continue
-
-    st = r["status"]
-    ev = r["evidence"].strip()
-    if st == "fixed":
-        # 旧阻断标为 fixed：必须候选内容确有变化，且引用的 file:line 真实可核验
-        if sev == "BLOCKER" and prev_sha and cand_sha == prev_sha:
-            synth.append({
-                "severity": sev,
-                "title": f"上轮阻断未核验关闭（{ref}/候选未变）：{prior.get('title', '?')}",
-                "where": prior.get("where", "?"),
-                "trigger": f"候选内容与上轮一致却声称 fixed（证据：{ev}）；若属误报请用 false_positive 并提供可复核反证",
-                "impact": prior.get("impact", ""),
-                "fix": prior.get("fix", ""),
-                "runnable": False,
-            })
-            continue
-        loc_ok, _, loc_err = verify_evidence_locations(ev)
-        if sev == "BLOCKER" and not loc_ok:
-            synth.append({
-                "severity": sev,
-                "title": f"上轮阻断修复证据无效（{ref}）：{prior.get('title', '?')}",
-                "where": prior.get("where", "?"),
-                "trigger": f"{loc_err}｜声称证据：{ev}",
-                "impact": prior.get("impact", ""),
-                "fix": prior.get("fix", ""),
-                "runnable": False,
-            })
-            continue
-    elif st == "false_positive":
-        # 候选未变也可因误报合理关闭，但必须提供可核验的反证（非空且无错误位置引用，且有实质说明或有效位置）
-        loc_ok, valid_refs, loc_err = verify_evidence_locations(ev)
-        non_ws_len = len(re.sub(r"\s+", "", ev))
-        if sev == "BLOCKER" and (not loc_ok or (valid_refs == 0 and non_ws_len < 12)):
-            reason = loc_err if not loc_ok else "误报关闭缺少具体文件位置或可复现反证"
-            synth.append({
-                "severity": sev,
-                "title": f"上轮阻断误报反证不足（{ref}）：{prior.get('title', '?')}",
-                "where": prior.get("where", "?"),
-                "trigger": f"{reason}｜提交反证：{ev}",
-                "impact": prior.get("impact", ""),
-                "fix": prior.get("fix", ""),
-                "runnable": False,
-            })
-            continue
+    elif status == "fixed" and prev_sha == cand_sha:
+        reason = "候选未变"
     else:
-        synth.append({
-            "severity": sev,
-            "title": f"上轮 finding 未关闭（{ref}/{st}）：{prior.get('title', '?')}",
-            "where": prior.get("where", "?"),
-            "trigger": (prior.get("trigger", "") + "｜复审证据：" + ev),
-            "impact": prior.get("impact", ""),
-            "fix": prior.get("fix", ""),
-            "runnable": False,
-        })
+        issue = digest(json.dumps(prior, ensure_ascii=False, sort_keys=True).encode())
+        old = checks.get(issue, {})
+        loc = location(prior["where"])
+        if old.get("candidate_sha") != prev_sha or not loc or not anchored(evidence, loc[0]):
+            reason = "无有效的原候选或同文件位置证据"
+        elif status == "fixed" and old.get("source_sha") == files[loc[0]]["sha256"]:
+            reason = "原问题所在文件未变"
+        elif (status == "false_positive" and not program) or old.get("exit") != (1 if status == "fixed" else 0):
+            reason = "缺少原候选复现或独立反证"
+        elif replay(prior, old)["exit"] != 0:
+            reason = "可信复现检查未通过或检查版本不一致"
+        else:
+            continue
+    synth.append(dict(prior, title=f"上轮 finding {reason}（{ref}）：{prior['title']}"))
+(root.parent / "reproductions.json").write_text(json.dumps(log, ensure_ascii=False))
+Path(synth_path).write_text(json.dumps(synth, ensure_ascii=False))
 
-open(synth_path, "w", encoding="utf-8").write(json.dumps(synth, ensure_ascii=False) + "\n")
 PY
 eval_rc=$?
 if [ "$eval_rc" -ne 0 ]; then
@@ -1335,7 +1243,14 @@ FINAL_BLOCKERS="$(jq '[.[] | select(.severity == "BLOCKER")] | length' "$RUN_DIR
 FINAL_NITS="$(jq '[.[] | select(.severity == "NIT")] | length' "$RUN_DIR/findings.json")"
 FINAL_VERDICT="pass"
 [ "$FINAL_BLOCKERS" -gt 0 ] && FINAL_VERDICT="block"
-jq '.previous' "$OUT_JSON" >"$RUN_DIR/previous.json"
+jq '.previous' "$OUT_JSON" >"$RUN_DIR/previous.json" || abort_review "保存复审结论失败"
+jq --argjson red "$REDACTED_JSON" --argjson bin "$BINARY_JSON" '
+    .needs_check + ($red | map("脱敏文件需独立核对 " + .)) + ($bin | map("二进制需独立核对 " + .path))
+    | unique
+  ' "$OUT_JSON" >"$RUN_DIR/pending.json" || abort_review "保存待核清单失败"
+if [ "$FINAL_BLOCKERS" -eq 0 ] && jq -e 'length > 0' "$RUN_DIR/pending.json" >/dev/null; then
+  FINAL_VERDICT="needs_check"
+fi
 
 # verdict 与 blockers 显式矛盾属于协议错误；「pass 但旧阻断未关闭」由程序强制为 block
 if [ "$MODEL_VERDICT" = "pass" ] && [ "$MODEL_BLOCKERS" -gt 0 ]; then
@@ -1354,9 +1269,9 @@ fi
 
 jq -n --argjson round "$ROUND" --arg scope "$SCOPE_LABEL" --arg verdict "$FINAL_VERDICT" \
   --argjson blockers "$FINAL_BLOCKERS" --argjson nits "$FINAL_NITS" \
-  --slurpfile findings "$RUN_DIR/findings.json" --slurpfile prev "$RUN_DIR/previous.json" \
+  --slurpfile findings "$RUN_DIR/findings.json" --slurpfile prev "$RUN_DIR/previous.json" --slurpfile pending "$RUN_DIR/pending.json" \
   '{verdict:$verdict, round:$round, scope:$scope, blockers:$blockers, nits:$nits,
-    findings:$findings[0], previous:$prev[0]}' >"$RESULT_JSON" || protocol "生成结果 JSON 失败"
+    findings:$findings[0], previous:$prev[0], needs_check:$pending[0]}' >"$RESULT_JSON" || abort_review "生成结果 JSON 失败"
 
 # ---- 写回状态（核对周期、轮号、调用 ID 与候选摘要；过期结果只留审计） ----
 SEALED=false
@@ -1364,7 +1279,9 @@ SEALED=false
 writeback_ok=0
 (
   flock 9 || exit 1
-  python3 - "$state_json" "$key" "$STATE_DIR" "$run_id" "$CYCLE" "$ROUND" "$candidate_sha" \
+  verify_snapshot && [ "$(verifier_digest)" = "$verifier_sha" ] && capture_snapshot "$TMP_DIR/final" 1 &&
+    [ "$(cat "$TMP_DIR/final/digest.txt")" = "$candidate_sha" ] || exit 2
+  python3 -I - "$state_json" "$key" "$STATE_DIR" "$run_id" "$CYCLE" "$ROUND" "$candidate_sha" \
     "$SEALED" "$FINAL_VERDICT" "$FINAL_BLOCKERS" "$FINAL_NITS" \
     "$RUN_DIR/findings.json" "$RUN_DIR/previous.json" "$RUN_DIR" <<'PY'
 import datetime, json, os, sys, tempfile
@@ -1409,9 +1326,13 @@ if (not isinstance(active, dict)
     sys.stderr.write(f"codex-review: 状态所有权/周期/摘要已变化，拒绝覆盖（本轮 {rnd}），已仅保留审计记录\n")
     sys.exit(2)
 
+pending = json.load(open(os.path.join(run_dir, "pending.json"), encoding="utf-8"))
+reproductions = json.load(open(os.path.join(run_dir, "reproductions.json"), encoding="utf-8"))
 round_rec = dict(active)
 round_rec.update({
     "state": "done",
+    "needs_check": pending,
+    "reproductions": reproductions,
     "sealed": sealed,
     "verdict": verdict,
     "blockers": blockers,
@@ -1426,6 +1347,7 @@ entry["round"] = rnd
 entry["cycle"] = cycle
 entry["state"] = "done"
 entry["sealed"] = sealed
+entry["needs_check"] = pending
 entry["verdict"] = verdict
 entry["blockers"] = blockers
 entry["nits"] = nits
@@ -1465,24 +1387,44 @@ os.replace(tmp_p, state_path)
 PY
 ) 9>"$state_lock" || writeback_ok=$?
 if [ "${writeback_ok:-0}" -ne 0 ]; then
+  mark_attempt_failed "候选漂移或写回异常"
   printf 'codex-review: 写回状态失败，本轮结果未入账。\n' >&2
   exit 2
 fi
 
-# 过期补丁/简报清理（不删除本次或近期日志）
-case "$RETENTION_DAYS" in
-  ''|*[!0-9]*) ;;
-  *)
-    if [ "$RETENTION_DAYS" -ge 1 ]; then
-      find "$STATE" -maxdepth 1 -type d -name 'review-*' -mtime "+$RETENTION_DAYS" \
-        ! -path "$RUN_DIR" -exec rm -rf -- {} + 2>/dev/null || true
-    fi
-    ;;
-esac
+# 只回收本工作树已归档、身份和摘要仍吻合的旧日志，保留在途和未决证据。
+if [[ "$RETENTION_DAYS" =~ ^[1-9][0-9]*$ ]]; then
+  python3 -I - "$state_json" "$STATE" "$RETENTION_DAYS" <<'PRUNE'
+import hashlib, json, os, shutil, sys, time
+from pathlib import Path
+state_file, folder, days = sys.argv[1:]
+cutoff = time.time() - int(days) * 86400
+for entry in json.loads(Path(state_file).read_bytes()).values():
+    if entry.get("schema_version") != 3:
+        continue
+    for archive in entry.get("archive", []):
+        if not archive.get("sealed"):
+            continue
+        for record in archive["rounds"].values():
+            path = Path(record["log_dir"])
+            try:
+                if (path.parent != Path(folder) or path.resolve() != path
+                        or not path.name.startswith("review-" + record["run_id"] + "-")
+                        or path.stat().st_mtime >= cutoff
+                        or hashlib.sha256((path / "manifest.json").read_bytes()).hexdigest() != record["candidate_sha"]):
+                    continue
+                for sub, _, _ in os.walk(path / "candidate"):
+                    if not os.path.islink(sub):
+                        os.chmod(sub, 0o700)
+                shutil.rmtree(path)
+            except OSError:
+                continue
+PRUNE
+fi
 
 # ---- 输出 ------------------------------------------------------------------
 if [ "$JSON_ONLY" -eq 1 ]; then
-  cat -- "$RESULT_JSON"
+  cat -- "$RESULT_JSON" || protocol "输出结论失败"
 else
   printf '\n=== 第 %s 周期第 %s/%s 轮审查结果：%s ===\n' "$CYCLE" "$ROUND" "$MAX_ROUNDS" "$FINAL_VERDICT"
   printf '范围：%s　BLOCKER %s 条，建议 %s 条\n' "$SCOPE_LABEL" "$FINAL_BLOCKERS" "$FINAL_NITS"
@@ -1499,6 +1441,11 @@ else
     jq -r '.[] | select(.severity == "NIT") | "  \(.where) — \(.title)"' "$RUN_DIR/findings.json"
   fi
   printf '\n日志：%s\n' "$RUN_DIR"
+fi
+
+if [ "$FINAL_VERDICT" = needs_check ]; then
+  jq -r '.[] | "待核 " + .' "$RUN_DIR/pending.json" >&2
+  exit 2
 fi
 
 if [ "$FINAL_BLOCKERS" -gt 0 ]; then

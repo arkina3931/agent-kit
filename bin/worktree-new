@@ -6,7 +6,7 @@
 # 建在工作树的同级目录 <repo>.worktrees/<名字>，和主仓分开，主仓状态不受影响。
 #
 # 删除外部工作树前会核对：路径在受管目录内、确为 git 关联工作树、不是主工作树或
-# 当前目录、没有 codex-worker 活跃写锁；有未提交/未跟踪/被忽略产物时列出并拒绝，
+# 当前目录、没有活跃写锁或待对账的 Orca 预留。有未提交/未跟踪/被忽略产物时列出并拒绝，
 # 只有显式 --force 才继续。分支不自动删除，名字会打出来由人决定。
 #
 # 用法：
@@ -19,7 +19,8 @@
 #   --force         删除时允许有未提交/未跟踪/被忽略产物；不改变路径与锁校验
 #   -h, --help
 #
-# 输出：新工作树的绝对路径（可直接喂给 codex-worker）。
+# 创建成功并核对三端规则、项目 Skill 和检查入口后输出工作树绝对路径。
+# 创建失败不清理现场；已建树但内容核对失败退出 2，保留现场，路径只写 stderr。
 
 set -uo pipefail
 
@@ -104,6 +105,11 @@ if [ -n "$REMOVE" ]; then
     [ -n "$holder" ] && printf '  持有者：%s\n' "$holder" >&2
     die "确认那个进程结束后再删；拒绝在写入进行中移除工作树"
   fi
+  # Orca 派发成功后本地锁会释放，远端进程可能仍在运行。持锁对账后再复验目标身份。
+  if [ -d "$KIT/state/orca/reservations" ] || [ -d "$KIT/state/orca/retries" ]; then
+    ak_check_writer_chain "$target_real" 3<<<'{"result":{"workers":[]}}' 4<<<'{}' \
+      || die "未确认同树 Orca 写者已退出，拒绝删除工作树"
+  fi
 
   # 锁内复验：防并发替换为软链或移出受管目录
   [ ! -L "$WT_BASE" ] && [ ! -L "$target" ] && [ -d "$target" ] || die "锁内复验失败：$target 状态已变或成为软链，拒绝删除"
@@ -147,13 +153,13 @@ if [ -n "${ORCA_CLI_COMMAND:-}" ]; then
   或：orca worktree create --name $NAME --json"
 fi
 
-if [ -n "$BASE" ]; then
-  git -C "$ROOT" rev-parse --verify "$BASE^{commit}" >/dev/null 2>&1 || die "--base 不存在：$BASE"
-fi
+base_oid="$(git -C "$ROOT" rev-parse --verify --end-of-options "${BASE:-HEAD}^{commit}" 2>/dev/null)" \
+  || die "基线提交不存在：${BASE:-HEAD}"
+common_dir="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)" || die "读取仓库身份失败"
 [ -L "$WT_BASE" ] && die "工作树目录是软链，拒绝使用：$WT_BASE"
 target="$WT_BASE/$NAME"
 
-# 按目标路径预留建树锁，防止并发创建同一目标；失败时只清理本次创建的对象，不动已有目录或分支。
+# 只防止配合这把锁的并发创建，不能从预检结果推断后续出现的同名对象归本次调用所有。
 mkdir -p "$STATE_CODEX/locks" 2>/dev/null || die "建不了锁目录：$STATE_CODEX/locks"
 chmod 700 "$STATE_CODEX/locks" 2>/dev/null || true
 create_key="$(printf '%s' "$target" | sha1sum | cut -c1-12)"
@@ -166,28 +172,23 @@ fi
 if git -C "$ROOT" show-ref --verify --quiet "refs/heads/$NAME"; then
   die "分支已存在：$NAME（拒绝覆盖或误删既有分支，请换个名字）"
 fi
-created_base=0
-if [ ! -d "$WT_BASE" ]; then
-  mkdir -p "$WT_BASE" || die "建不了工作树目录：$WT_BASE"
-  created_base=1
-fi
+mkdir -p "$WT_BASE" || die "建不了工作树目录：$WT_BASE"
+[ ! -L "$WT_BASE" ] || die "建树前目录变为软链，拒绝使用：$WT_BASE"
 
 # git 自己的 "Preparing worktree" 提示走 stderr，stdout 只留路径，方便 $(...) 直接吃。
-add_ok=0
-if [ -n "$BASE" ]; then
-  git -C "$ROOT" worktree add -b "$NAME" "$target" "$BASE" >&2 && add_ok=1
-else
-  git -C "$ROOT" worktree add -b "$NAME" "$target" >&2 && add_ok=1
+if ! git -C "$ROOT" worktree add -b "$NAME" "$target" "$base_oid" >&2; then
+  printf 'worktree-new: 建树失败，保留现场。仓库 %s，目标 %s，基线 %s\n' "$ROOT" "$target" "$base_oid" >&2
+  printf '  目标现状 %s，refs/heads/%s 现值 %s\n' \
+    "$(stat -c '%F dev:ino=%d:%i' -- "$target" 2>/dev/null || echo 未知)" "$NAME" \
+    "$(git -C "$ROOT" show-ref --hash --verify "refs/heads/$NAME" 2>/dev/null || echo 未知)" >&2
+  exit 1
 fi
-if [ "$add_ok" -ne 1 ]; then
-  # 只清理本次调用新产生的目录/分支，绝不触碰既有对象
-  if [ -d "$target" ]; then rm -rf -- "$target" 2>/dev/null || true; fi
-  git -C "$ROOT" worktree prune 2>/dev/null || true
-  if git -C "$ROOT" show-ref --verify --quiet "refs/heads/$NAME"; then
-    git -C "$ROOT" branch -D "$NAME" >/dev/null 2>&1 || true
-  fi
-  if [ "$created_base" -eq 1 ]; then rmdir "$WT_BASE" 2>/dev/null || true; fi
-  die "建工作树失败"
+if [ -L "$WT_BASE" ] || [ -L "$target" ] || [ "$(ak_worktree_root "$target")" != "$target" ] ||
+    [ "$(git -C "$target" rev-parse --path-format=absolute --git-common-dir)" != "$common_dir" ] ||
+    [ "$(git -C "$target" rev-parse HEAD)" != "$base_oid" ] ||
+    [ "$(git -C "$target" symbolic-ref -q HEAD)" != "refs/heads/$NAME" ]; then
+  printf 'worktree-new: 新树身份与预期不符，保留现场 %s，未复制规则。\n' "$target" >&2
+  exit 2
 fi
 
 # 未跟踪的规则文件不会随 git worktree add 带过来，这里手动补一份。
@@ -200,8 +201,10 @@ for rel in AGENTS.md GEMINI.md CLAUDE.md; do
     printf 'worktree-new: %s 是软链，未复制到新工作树（避免把私有规则展开成副本）\n' "$ROOT/$rel" >&2
   elif [ -f "$ROOT/$rel" ] && [ ! -e "$target/$rel" ] && [ ! -L "$target/$rel" ]; then
     if dst_tmp="$(mktemp "$target/$rel.XXXXXX")"; then
-      if cp -- "$ROOT/$rel" "$dst_tmp" && chmod 600 "$dst_tmp" 2>/dev/null; then
-        mv -- "$dst_tmp" "$target/$rel" || { rm -f "$dst_tmp"; printf 'worktree-new: 放置 %s 失败\n' "$rel" >&2; }
+      if cp -P -- "$ROOT/$rel" "$dst_tmp" && [ ! -L "$dst_tmp" ] && chmod 600 "$dst_tmp" 2>/dev/null; then
+        # 只允许创建缺失项，不能覆盖建树后其他进程已写入的规则。
+        ln -T -- "$dst_tmp" "$target/$rel" || printf 'worktree-new: 放置 %s 失败\n' "$rel" >&2
+        rm -f -- "$dst_tmp"
       else
         rm -f "$dst_tmp"; printf 'worktree-new: 复制 %s 失败\n' "$rel" >&2
       fi
@@ -211,6 +214,68 @@ for rel in AGENTS.md GEMINI.md CLAUDE.md; do
   fi
 done
 
-# 同一套件按仓库挂载的 Skill 与验证入口不进版本库时不会自动出现在新树；
-# 需要就先提交进仓库（或在新树重跑 ccf-init / project-init）。这里不悄悄复制未跟踪目录。
+# 两棵树也可能同时保留着旧版托管块。普通手写规则只做下方主树与子树的比较。
+git_dir="$(git -C "$ROOT" rev-parse --absolute-git-dir)" || exit 2
+managed=0
+for rel in AGENTS.md GEMINI.md CLAUDE.md; do
+  if [ -f "$ROOT/$rel" ] && [ ! -L "$ROOT/$rel" ] && grep -q '^<!-- agent-kit:start' "$ROOT/$rel"; then
+    managed=1
+  fi
+done
+failed=0
+if [ -e "$git_dir/agent-kit/project-init.json" ] || [ "$managed" -eq 1 ]; then
+  "$KIT/bin/project-init" --check "$target" >&2 || failed=1
+fi
+
+# Git 可能带入旧规则。项目 Skill 与检查入口只核对，不自动复制或执行。
+if ! python3 -I - "$ROOT" "$target" <<'PY'
+import hashlib, stat, sys
+from pathlib import Path
+
+def manifest(root, name):
+    path = root
+    for part in Path(name).parts:
+        path = path / part
+        if path.is_symlink():
+            raise ValueError(f"软链 {path}")
+        try:
+            path.stat()
+        except FileNotFoundError:
+            return None
+
+    def digest(item):
+        mode = item.lstat().st_mode
+        if stat.S_ISREG(mode):
+            h = hashlib.sha256()
+            with item.open('rb') as source:
+                for chunk in iter(lambda: source.read(65536), b''):
+                    h.update(chunk)
+            return h.digest(), bool(mode & 0o111)
+        if stat.S_ISDIR(mode):
+            return {entry.name: digest(entry) for entry in item.iterdir()}
+        raise ValueError(f"非普通文件 {item}")
+
+    return digest(path)
+
+main, child = map(Path, sys.argv[1:])
+ready = True
+for name in ("AGENTS.md", "GEMINI.md", "CLAUDE.md", ".agents/skills",
+             ".claude/skills", "scripts/check.sh", ".agent-kit/checks.json"):
+    try:
+        if manifest(main, name) == manifest(child, name):
+            continue
+        reason = "与主树不同或缺失"
+    except (OSError, ValueError) as error:
+        reason = str(error)
+    print(f"worktree-new: {name} {reason}", file=sys.stderr)
+    ready = False
+sys.exit(0 if ready else 2)
+PY
+then
+  failed=1
+fi
+if [ "$failed" -eq 1 ]; then
+  printf 'worktree-new: 子树已保留在 %s，核对差异后再派工。\n' "$target" >&2
+  exit 2
+fi
 printf '%s\n' "$target"

@@ -36,6 +36,7 @@
 # 退出码：0 成功；1 参数或环境错误；2 模型调用/协议失败；3 超时。
 
 set -uo pipefail
+umask 077
 
 KIT="${AGENT_KIT:-$HOME/.agent-kit}"
 STATE="$KIT/state/agy"
@@ -167,6 +168,7 @@ done_file="$STATE/done-$run_id.json"
 HOST="$(hostname 2>/dev/null || printf host)"
 MINTMP="$(mktemp -d "${TMPDIR:-/tmp}/agent-kit-agy.XXXXXX")" || die "建不了会话临时目录"
 chmod 700 "$MINTMP"
+trap 'rm -rf -- "$MINTMP"' EXIT
 
 # 按项目物理根隔离会话历史存储，避免不同项目的历史混入同一沙箱。
 PROJ_ID="$(ak_worktree_root "$DIR" 2>/dev/null || printf '%s' "$DIR")"
@@ -303,7 +305,7 @@ mkdir -p "$SANDBOX_HOME/.gemini/antigravity-cli/cache" \
          "$SANDBOX_HOME/.config/antigravity" \
          "$SANDBOX_HOME/.cache/antigravity/bin" \
          "$SANDBOX_HOME/.local/share" \
-         "$MINTMP/tmp"
+         "$MINTMP/empty-dir" "$MINTMP/tmp"
 : >"$SANDBOX_HOME/.gemini/antigravity-cli/conversation_summaries.db"
 : >"$SANDBOX_HOME/.gemini/antigravity-cli/history.jsonl"
 : >"$MINTMP/empty"
@@ -331,70 +333,87 @@ chmod -R go-rwx "$SANDBOX_HOME" 2>/dev/null || true
 
 # 环境变量只传白名单：代理、证书、locale、模型 API key（若用户用 key 而非登录态）。
 sandbox_args() {
-  printf '%s\n' --die-with-parent --unshare-pid --unshare-ipc --unshare-uts --tmpfs / --tmpfs /tmp
-  printf '%s\n' --dir /sandbox-bin
-  printf '%s\n' --ro-bind "$AGY_BIN" /sandbox-bin/agy
+  printf '%s\0' --die-with-parent --unshare-pid --unshare-ipc --unshare-uts --tmpfs / --tmpfs /tmp
+  printf '%s\0' --dir /sandbox-bin
+  printf '%s\0' --ro-bind "$AGY_BIN" /sandbox-bin/agy
   for sysdir in /usr /lib /lib64 /bin /sbin /etc /opt /nix; do
-    [ -e "$sysdir" ] && printf '%s\n' --ro-bind "$sysdir" "$sysdir"
+    [ -e "$sysdir" ] && printf '%s\0' --ro-bind "$sysdir" "$sysdir"
   done
   # resolv.conf 可能是指向 /run/systemd/resolve 的软链；把目标只读带上。
   local resolv_target
   resolv_target="$(readlink -f /etc/resolv.conf 2>/dev/null || true)"
   if [ -n "$resolv_target" ] && [ -e "$resolv_target" ]; then
-    printf '%s\n' --ro-bind "$resolv_target" "$resolv_target"
+    printf '%s\0' --ro-bind "$resolv_target" "$resolv_target"
   fi
-  printf '%s\n' --proc /proc --dev /dev
-  printf '%s\n' --dir /sandbox --bind "$MINTMP" /sandbox
+  printf '%s\0' --proc /proc --dev /dev
+  printf '%s\0' --dir /sandbox --bind "$MINTMP" /sandbox
   # 会话存储持久化到 kit state（仅 agy-ask 自己用过的会话），支持 --resume；
   # 其他宿主历史、MCP、插件配置都不进沙箱。
-  printf '%s\n' --bind "$AGY_STORE/conversations" /sandbox/home/.gemini/antigravity-cli/conversations
-  printf '%s\n' --bind "$AGY_STORE/conversation_summaries.db" /sandbox/home/.gemini/antigravity-cli/conversation_summaries.db
-  printf '%s\n' --bind "$AGY_STORE/history.jsonl" /sandbox/home/.gemini/antigravity-cli/history.jsonl
-  # 按最小需要挂载项目输入：
-  #   - 显式给 --include 时，仅挂载获准子路径（其余位置不可见）；
-  #   - 未给 --include 时，只读挂载 DIR，并自动用 /dev/null 遮蔽常见凭据文件（.env / *.pem / *.key 等）。
+  printf '%s\0' --bind "$AGY_STORE/conversations" /sandbox/home/.gemini/antigravity-cli/conversations
+  printf '%s\0' --bind "$AGY_STORE/conversation_summaries.db" /sandbox/home/.gemini/antigravity-cli/conversation_summaries.db
+  printf '%s\0' --bind "$AGY_STORE/history.jsonl" /sandbox/home/.gemini/antigravity-cli/history.jsonl
+  # 先挂载所有获准目录，再遮蔽受保护对象，后面的 --include 不能重新暴露它们。
   if [ "${#RESOLVED_INCLUDES[@]}" -gt 0 ]; then
-    printf '%s\n' --tmpfs "$DIR"
+    printf '%s\0' --tmpfs "$DIR"
     local inc_p
     for inc_p in "${RESOLVED_INCLUDES[@]}"; do
-      printf '%s\n' --ro-bind "$inc_p" "$inc_p"
+      printf '%s\0' --ro-bind "$inc_p" "$inc_p"
     done
   else
-    printf '%s\n' --ro-bind "$DIR" "$DIR"
-    local sf rel_sf
-    while IFS= read -r -d '' sf; do
-      rel_sf="${sf#"$DIR"/}"
-      if ak_is_secret_path "$rel_sf"; then
-        printf '%s\n' --ro-bind "$MINTMP/empty" "$sf"
-      fi
-    done < <(find "$DIR" -maxdepth 4 -not -path '*/.git/*' -not -path '*/node_modules/*' -type f -print0 2>/dev/null)
+    printf '%s\0' --ro-bind "$DIR" "$DIR"
   fi
-  printf '%s\n' --chdir "$DIR"
-  printf '%s\n' --clearenv
-  printf '%s\n' --setenv HOME /sandbox/home
-  printf '%s\n' --setenv PATH /sandbox-bin:/usr/local/bin:/usr/bin:/bin
-  printf '%s\n' --setenv TMPDIR /sandbox/tmp
-  printf '%s\n' --setenv XDG_CACHE_HOME /sandbox/home/.cache
-  printf '%s\n' --setenv XDG_CONFIG_HOME /sandbox/home/.config
-  printf '%s\n' --setenv XDG_DATA_HOME /sandbox/home/.local/share
-  printf '%s\n' --setenv LANG "${LANG:-C.UTF-8}"
-  printf '%s\n' --setenv LC_ALL "${LC_ALL:-${LANG:-C.UTF-8}}"
-  printf '%s\n' --setenv TERM dumb
-  printf '%s\n' --setenv USER "${USER:-$(id -un 2>/dev/null || printf user)}"
-  printf '%s\n' --setenv LOGNAME "${LOGNAME:-${USER:-user}}"
+  python3 -I - "$DIR" "$MINTMP" "${RESOLVED_INCLUDES[@]}" 3< <(ak_secret_policy_py) <<'PY' || return 1
+import os, stat, sys
+from pathlib import Path
+exec(open('/dev/fd/3').read())
+root, tmp, *included = map(Path, sys.argv[1:])
+def scan(path):
+    info = path.lstat()
+    if path != root and (path.name == ".git" or is_secret(path.name)):
+        if stat.S_ISLNK(info.st_mode):
+            sys.exit("受保护对象为软链，无法可靠遮蔽")
+        mask = tmp / ("empty-dir" if stat.S_ISDIR(info.st_mode) else "empty")
+        for arg in ("--ro-bind", mask, path):
+            sys.stdout.buffer.write(os.fsencode(arg) + b"\0")
+    elif stat.S_ISDIR(info.st_mode):
+        for child in path.iterdir():
+            scan(child)
+for start in set(included or [root]):
+    if any(p == ".git" or is_secret(p) for p in start.relative_to(root).parts):
+        sys.exit("--include 指向受保护对象")
+    scan(start)
+PY
+  printf '%s\0' --chdir "$DIR"
+  printf '%s\0' --clearenv
+  printf '%s\0' --setenv HOME /sandbox/home
+  printf '%s\0' --setenv PATH /sandbox-bin:/usr/local/bin:/usr/bin:/bin
+  printf '%s\0' --setenv TMPDIR /sandbox/tmp
+  printf '%s\0' --setenv XDG_CACHE_HOME /sandbox/home/.cache
+  printf '%s\0' --setenv XDG_CONFIG_HOME /sandbox/home/.config
+  printf '%s\0' --setenv XDG_DATA_HOME /sandbox/home/.local/share
+  printf '%s\0' --setenv LANG "${LANG:-C.UTF-8}"
+  printf '%s\0' --setenv LC_ALL "${LC_ALL:-${LANG:-C.UTF-8}}"
+  printf '%s\0' --setenv TERM dumb
+  printf '%s\0' --setenv USER "${USER:-$(id -un 2>/dev/null || printf user)}"
+  printf '%s\0' --setenv LOGNAME "${LOGNAME:-${USER:-user}}"
   local v
   for v in http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
            SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE NODE_EXTRA_CA_CERTS \
            GEMINI_API_KEY GOOGLE_API_KEY; do
-    [ -n "${!v:-}" ] && printf '%s\n' --setenv "$v" "${!v}"
+    [ -n "${!v:-}" ] && printf '%s\0' --setenv "$v" "${!v}"
   done
   return 0
 }
 
 run_once() {
   local -a bargs=() cmd=()
-  local line
-  while IFS= read -r line; do bargs+=("$line"); done < <(sandbox_args)
+  # 路径和环境值可以含换行。逐个读取 NUL 分隔的参数，并核对生成进程的退出状态。
+  local stream pid
+  exec {stream}< <(sandbox_args)
+  pid=$!
+  mapfile -d '' -t bargs <&"$stream" || return 2
+  exec {stream}<&-
+  wait "$pid" || { printf 'agy-ask: 无法核实所有挂载路径，未调用模型。\n' >&2; return 2; }
 
   local prompt_host="$MINTMP/tmp/prompt.$$.$RANDOM"
   ( umask 077; printf '%s' "$PROMPT" >"$prompt_host" ) || { printf 'agy-ask: 写不了临时 prompt\n' >&2; return 2; }
@@ -415,17 +434,14 @@ run_once() {
     {
       printf '## agy-ask %s\n' "$run_id"
       printf '## dir=%s model=%s effort=%s mode=%s resume=%s\n\n' "$DIR" "$FULL_MODEL" "$EFFORT" "$MODE" "${RESUME:-none}"
-      printf '## task\n%s\n' "$TASK"
     } >"$log"
   )
-  ( umask 077; timeout --signal=TERM --kill-after=10 "$TIMEOUT" bwrap "${bargs[@]}" "${cmd[@]}" \
-      >"$log.json" 2>"$log.err" )
-  local rc=$?
-
-  local reply conv status
-  reply="$(jq -r '.response // empty' "$log.json" 2>/dev/null || true)"
-  conv="$(jq -r '.conversation_id // empty' "$log.json" 2>/dev/null || true)"
-  status="$(jq -r '.status // empty' "$log.json" 2>/dev/null || true)"
+  local result rc reply conv status
+  result="$(timeout --signal=TERM --kill-after=10 "$TIMEOUT" bwrap "${bargs[@]}" "${cmd[@]}" 2>/dev/null)"
+  rc=$?
+  reply="$(jq -r '.response // empty' <<<"$result" 2>/dev/null || true)"
+  conv="$(jq -r '.conversation_id // empty' <<<"$result" 2>/dev/null || true)"
+  status="$(jq -r '.status // empty' <<<"$result" 2>/dev/null || true)"
 
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     ( umask 077; printf '\n## 超时 %ss\n' "$TIMEOUT" >>"$log" )
@@ -435,7 +451,6 @@ run_once() {
   if [ "$rc" -ne 0 ]; then
     ( umask 077; printf '\n## agy 非零退出 rc=%s status=%s\n' "$rc" "${status:-none}" >>"$log" )
     printf 'agy-ask: agy 调用失败（exit %s），即使有残留回复也不放行。日志 %s\n' "$rc" "$log" >&2
-    tail -c 1500 "$log.err" >&2 2>/dev/null || true
     return 2
   fi
   if [ -z "$reply" ]; then
@@ -449,10 +464,10 @@ run_once() {
     return 2
   fi
 
-  (
-    umask 077
-    printf '\n## reply（会话 %s）\n%s\n' "${conv:-none}" "$reply" >>"$log"
-  ) || true
+  if [ "$BG" -eq 1 ]; then
+    printf '%s\n' "$reply" >"$log.reply" || return 2
+  fi
+  printf '\n## 已完成 会话=%s\n' "$conv" >>"$log"
 
   if [ "$RAW" -eq 1 ]; then
     printf '%s\n' "$reply"
@@ -493,7 +508,7 @@ if [ "$BG" -eq 1 ]; then
   write_meta "$bg_pid"
   trap - EXIT
   printf '已受理（后台）：run=%s pid=%s\n' "$run_id" "$bg_pid"
-  printf '日志：%s\n' "$log"
+  printf '日志：%s\n成功后的回复：%s.reply\n' "$log" "$log"
   printf '状态：agy-ask --status %s\n' "$run_id"
   exit 0
 fi
